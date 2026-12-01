@@ -116,4 +116,4 @@ For residual-direction methods, call `model.last_token_residuals(ids, layers=[16
 
 Register a PyPI trusted publisher for project `bonsai-ptq-trainer`, owner `electroglyph`, repository `ternary_trainer`, workflow `publish.yml` and environment `pypi`. For the first release use the [pending publisher form](https://pypi.org/manage/account/publishing/).
 
-Publish a GitHub Release whose tag matches the version in `pyproject.toml`, such as `v0.1.0`. GitHub Actions builds both distributions, checks their metadata, tests the wheel on CPU and uploads the tested artifacts to PyPI. For each subsequent release, bump the project version before tagging.
+Push a Git tag matching the version in `pyproject.toml`, for example with `git tag v0.1.0` and `git push origin refs/tags/v0.1.0`. GitHub Actions builds both distributions, checks their metadata, tests the wheel on CPU and uploads the tested artifacts to PyPI. For each subsequent release, bump the project version before tagging.
