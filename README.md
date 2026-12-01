@@ -111,3 +111,9 @@ python tests/smoke_integration.py "$source_gguf" smoke
 The scripts write their full-model and integration results to the chosen output directory. These runs use fixed smoke fixtures. Use the task evaluation above to measure generalization.
 
 For residual-direction methods, call `model.last_token_residuals(ids, layers=[16, 32])` with one unpadded token vector on the model device. It returns the final token's FP32 post-block residual at each requested zero-based layer and stops at the deepest requested block.
+
+## Publishing
+
+Register a PyPI trusted publisher for project `bonsai-ptq-trainer`, owner `electroglyph`, repository `ternary_trainer`, workflow `publish.yml` and environment `pypi`. For the first release use the [pending publisher form](https://pypi.org/manage/account/publishing/).
+
+Publish a GitHub Release whose tag matches the version in `pyproject.toml`, such as `v0.1.0`. GitHub Actions builds both distributions, checks their metadata, tests the wheel on CPU and uploads the tested artifacts to PyPI. For each subsequent release, bump the project version before tagging.
