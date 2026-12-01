@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 
 from .codec import hard_tile, pack, unpack
 from .gguf import GGUF
@@ -82,7 +82,7 @@ def load_checkpoint(cls, directory, *, source=None, device=None, **overrides):
         if path.digest() != digest:
             raise ValueError("Checkpoint GGUF source SHA-256 mismatch")
         model = cls(path, **(metadata | overrides))
-        state = load_file(weight_path)
+        state = {name: handle.get_tensor(name) for name in handle.keys()}
     if any(w.dtype != torch.float32 for w in state.values()):
         raise ValueError("Checkpoint masters must be FP32")
     model.load_state_dict(state, strict=True)

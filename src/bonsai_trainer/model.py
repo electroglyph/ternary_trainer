@@ -218,14 +218,41 @@ class BonsaiForCausalLM(PreTrainedModel):
     def get_output_embeddings(self):
         return self.lm_head
 
-    def _sequence(self, ids, positions):
+    @torch.no_grad()
+    def last_token_residuals(self, input_ids, layers):
+        """Post-block residuals for the final token of one unpadded text prompt."""
+        layers = tuple(layers)
+        if not layers or any(type(i) is not int or not 0 <= i < len(self.layers) for i in layers):
+            raise ValueError("Expected zero-based decoder layer indices")
+        if input_ids.ndim != 1 or input_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Expected one unpadded vector of token IDs")
+        if not 0 < len(input_ids) <= self.spec.context:
+            raise ValueError("Invalid prompt length")
+        if (input_ids < 0).any() or (input_ids >= self.spec.vocab).any():
+            raise ValueError("Token ID outside vocabulary")
+        output = {}
+        positions = torch.arange(len(input_ids), device=input_ids.device)
+        with torch.autocast(input_ids.device.type, enabled=False):
+            self._backbone(input_ids, positions, captures=output, layers=layers)
+        return output
+
+    def _backbone(self, ids, positions, *, captures=None, layers=()):
         x = self.embed_tokens(ids)
         angles = positions.float()[:, None] * self.rope_freq
-        for layer in self.layers:
+        stop = max(layers) if layers else len(self.layers) - 1
+        for i, layer in enumerate(self.layers):
             if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
                 x = checkpoint(layer, x, angles, use_reentrant=False)
             else:
                 x = layer(x, angles)
+            if captures is not None and i in layers:
+                captures[i] = x[-1].clone()
+            if i == stop:
+                break
+        return x
+
+    def _sequence(self, ids, positions):
+        x = self._backbone(ids, positions)
         return self.lm_head(rms(x, self.final_norm, self.spec.eps))
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, labels=None,

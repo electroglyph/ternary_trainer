@@ -270,3 +270,27 @@ def test_cuda_unpack_against_host():
     expected = torch.from_numpy((q * scales.astype(np.float32)[..., None]).reshape(7, 384))
     for dtype in (torch.float32, torch.bfloat16, torch.float16):
         torch.testing.assert_close(dequant(blocks, dtype).cpu(), expected.to(dtype), rtol=0, atol=0)
+
+
+def test_residual_api_and_scalar_embedding(miniature):
+    model = BonsaiForCausalLM(miniature, trainable="token_embd.weight", precision="float32")
+    ids = torch.tensor([1, 2, 3])
+    captured = {}
+    def capture(module, args, output):
+        captured[1] = output[-1].detach()
+    hook = model.layers[1].register_forward_hook(capture)
+    model(ids[None])
+    hook.remove()
+    torch.testing.assert_close(model.last_token_residuals(ids, [1])[1], captured[1])
+    torch.testing.assert_close(model.embed_tokens(ids[0]), model.embed_tokens(ids[:1])[0])
+
+
+def test_bfloat16_shadow_gradient_uses_compute_operands(miniature):
+    name = "blk.0.ffn_down.weight"
+    model = BonsaiForCausalLM(miniature, trainable=[name], precision="bfloat16")
+    matrix = model.selected[name]
+    x = torch.randn(7, matrix.width)
+    dy = torch.randn(7, matrix.rows)
+    matrix(x, rotated=True).backward(dy)
+    g = (dy.bfloat16().float().T @ x.bfloat16().float()).reshape_as(matrix.shadows)
+    torch.testing.assert_close(matrix.shadows.grad, g * matrix.scales.half().float().unsqueeze(-1))

@@ -35,9 +35,9 @@ class _Projection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, shadows, scales, matrix):
         ctx.matrix = matrix
-        ctx.save_for_backward(x if any(ctx.needs_input_grad[1:3]) else None, shadows, scales)
-        result = torch.empty((x.shape[0], matrix.rows), dtype=torch.float32, device=x.device)
         x_compute = x.to(matrix.compute_dtype)
+        ctx.save_for_backward(x_compute if any(ctx.needs_input_grad[1:3]) else None, shadows, scales)
+        result = torch.empty((x.shape[0], matrix.rows), dtype=torch.float32, device=x.device)
         for start, end in matrix.tiles():
             w = matrix.tile(start, end, x.device, shadows, scales)
             result[:, start:end] = F.linear(x_compute, w)
@@ -58,7 +58,7 @@ class _Projection(torch.autograd.Function):
                     w = matrix.tile(start, end, grad_y.device, shadows, scales)
                     grad_x.add_(dy.to(matrix.compute_dtype) @ w)
                 if need_u or need_s:
-                    g = (dy.float().T @ x.float()).reshape(end - start, -1, 128)
+                    g = (dy.to(matrix.compute_dtype).float().T @ x.float()).reshape(end - start, -1, 128)
                     if need_u:
                         grad_u[start:end] = g * rounded_scales(scales[start:end]).float().unsqueeze(-1)
                     if need_s:
@@ -131,8 +131,8 @@ class PackedWeight(nn.Module):
                 e = (trits * delta.astype(np.float32)[..., None]).reshape(*x.shape, self.width)
                 e = torch.from_numpy(e).to(x.device)
             else:
-                e = ste_lookup(self.shadows[x].flatten(0, x.ndim - 1),
-                               self.scales[x].flatten(0, x.ndim - 1)).reshape(*x.shape, self.width)
+                ids = x.reshape(-1)
+                e = ste_lookup(self.shadows[ids], self.scales[ids]).reshape(*x.shape, self.width)
             return fwht(e, self.block_size) * self.signs
         hidden = x if rotated else self.rotate(x)
         with torch.autocast(hidden.device.type, enabled=False):

@@ -94,7 +94,7 @@ The evaluator scores the same IDs in the same Prism backend, uses a token-weight
 
 For a folded projection the row input is multiplied by the fixed signs, then transformed with normalized 1024-wide Sylvester Walsh–Hadamard blocks. The embedding uses the inverse order after lookup. Gated DeltaNet uses the original tiled head order through its convolution, decay and recurrence, then converts to grouped order at the folded `ssm_out` projection. GGUF export writes those same stored-basis trits and scales.
 
-The full smoke compares the PyTorch FP32 path to Prism, whose packed dot products can use different activation rounding. Require exact equality for decoded trits, scale bits, unchanged bytes and PyTorch-to-PyTorch reimport logits. The [design plan](../trainer.md) records the format, rotations and implementation rationale.
+The full smoke compares the PyTorch FP32 path to Prism, whose packed dot products can use different activation rounding. Require exact equality for decoded trits, scale bits, unchanged bytes and PyTorch-to-PyTorch reimport logits.
 
 ## Reproduce the smoke tests
 
@@ -108,4 +108,6 @@ python tests/smoke_3090.py "$source_gguf" smoke --prism /home/anon/prism
 python tests/smoke_integration.py "$source_gguf" smoke
 ```
 
-See [full-model smoke results](smoke/report.json), [fresh-process verification](smoke/verification.json) and [512-token BF16 and caller integration results](smoke/length512/integration.json). These runs use fixed smoke fixtures. Use the task evaluation above to measure generalization.
+The scripts write their full-model and integration results to the chosen output directory. These runs use fixed smoke fixtures. Use the task evaluation above to measure generalization.
+
+For residual-direction methods, call `model.last_token_residuals(ids, layers=[16, 32])` with one unpadded token vector on the model device. It returns the final token's FP32 post-block residual at each requested zero-based layer and stops at the deepest requested block.
