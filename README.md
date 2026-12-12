@@ -15,12 +15,15 @@ Use Python 3.10+ and CUDA-enabled PyTorch. From this checkout, run the command f
 
 Use separate environments for Unsloth and standalone TRL if you want the latest compatible releases of each.
 
-## Load the model
+## Train for 10 steps
 
-Start a fresh script with this block, then append **one** example below. For Unsloth, uncomment the first import so it runs before the other libraries.
+Copy any one example into a fresh Python script and replace `/path/to/model.gguf` with your GGUF path. Each script loads the model and tokenizer, trains on two sample texts, and saves a checkpoint to `run/checkpoint`.
+
+Run `bonsai-ptq inspect /path/to/model.gguf` to list trainable tensors. Start with one projection on one GPU. Set `train_scales=True` to update scales alongside the ternary codes. If GPU memory is tight, pass `resident=False` to stream frozen weights from the CPU.
+
+### PyTorch
 
 ```python
-# import unsloth
 from bonsai_trainer import BonsaiForCausalLM, projected_adamw
 
 model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(
@@ -30,17 +33,7 @@ model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(
     train_scales=False,
 )
 texts = ["The train arrived at noon.", "We walked home from the station."]
-```
 
-Run `bonsai-ptq inspect /path/to/model.gguf` to list trainable tensors. Start with one projection on one GPU. Set `train_scales=True` to update scales alongside the ternary codes. If GPU memory is tight, pass `resident=False` to stream frozen weights from the CPU.
-
-## Train for 10 steps
-
-These short runs reuse two examples. Replace `texts` with your training data and adjust the step count for a longer run.
-
-### PyTorch
-
-```python
 model.train()
 optimizer = projected_adamw(model)
 batch = tokenizer(texts, padding=True, return_tensors="pt").to("cuda")
@@ -52,12 +45,23 @@ for step in range(1, 11):
     loss.backward()
     optimizer.step()
     print(f"step {step} loss {loss.item():.4f}")
+
+model.save_pretrained("run/checkpoint")
 ```
 
 ### Transformers Trainer
 
 ```python
 from transformers import DataCollatorForLanguageModeling, Trainer, TrainingArguments
+from bonsai_trainer import BonsaiForCausalLM, projected_adamw
+
+model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(
+    "/path/to/model.gguf",
+    device="cuda",
+    trainable=["blk.0.ffn_down.weight"],
+    train_scales=False,
+)
+texts = ["The train arrived at noon.", "We walked home from the station."]
 
 trainer = Trainer(
     model=model,
@@ -67,6 +71,8 @@ trainer = Trainer(
     optimizers=(projected_adamw(model), None),
 )
 trainer.train()
+
+model.save_pretrained("run/checkpoint")
 ```
 
 ### TRL
@@ -74,7 +80,15 @@ trainer.train()
 ```python
 from datasets import Dataset
 from trl import SFTConfig
-from bonsai_trainer import make_sft_trainer
+from bonsai_trainer import BonsaiForCausalLM, make_sft_trainer
+
+model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(
+    "/path/to/model.gguf",
+    device="cuda",
+    trainable=["blk.0.ffn_down.weight"],
+    train_scales=False,
+)
+texts = ["The train arrived at noon.", "We walked home from the station."]
 
 trainer = make_sft_trainer(
     model, tokenizer,
@@ -85,14 +99,25 @@ trainer = make_sft_trainer(
     ),
 )
 trainer.train()
+
+model.save_pretrained("run/checkpoint")
 ```
 
 ### Unsloth
 
 ```python
+import unsloth
 from datasets import Dataset
 from trl import SFTConfig
-from bonsai_trainer import make_unsloth_trainer
+from bonsai_trainer import BonsaiForCausalLM, make_unsloth_trainer
+
+model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(
+    "/path/to/model.gguf",
+    device="cuda",
+    trainable=["blk.0.ffn_down.weight"],
+    train_scales=False,
+)
+texts = ["The train arrived at noon.", "We walked home from the station."]
 
 trainer = make_unsloth_trainer(
     model, tokenizer,
@@ -104,17 +129,15 @@ trainer = make_unsloth_trainer(
     ),
 )
 trainer.train()
+
+model.save_pretrained("run/checkpoint")
 ```
 
 Both SFT helpers use projected AdamW and expect padded batches with the default NLL loss. They train the selected GGUF weights directly. LoRA, cached generation and sequence packing are unsupported. Standalone TRL uses Bonsai's loss, so fused-head entropy and token accuracy metrics are unavailable.
 
-## Save and export
+## Export the checkpoint
 
-Append this line to any example. Keep the original GGUF alongside your checkpoint. Reloading checks its SHA-256.
-
-```python
-model.save_pretrained("run/checkpoint")
-```
+Keep the original GGUF available. Reloading checks its SHA-256.
 
 ```bash
 bonsai-ptq diagnostics run/checkpoint
