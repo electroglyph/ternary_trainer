@@ -2,16 +2,18 @@
 
 Train selected weights of Prism Ternary Bonsai 2.5 27B directly from a `PTQ1_0` GGUF. The file supplies the model and tokenizer. Frozen weights stay packed, and you can export your updates to a new GGUF.
 
-## Install
+## Install from PyPI
 
-Use Python 3.10+ and CUDA-enabled PyTorch. From this checkout, run the command for your training loop.
+Install [bonsai-ptq-trainer](https://pypi.org/project/bonsai-ptq-trainer/) with Python 3.10 or newer. For the GPU examples below, use CUDA-enabled PyTorch and choose one command for your training loop.
 
 | Training loop | Install |
 | --- | --- |
-| PyTorch | `python -m pip install -e '.[cuda]'` |
-| Transformers Trainer | `python -m pip install -e '.[cuda,trainer]'` |
-| TRL | `python -m pip install -e '.[cuda,trl]'` |
-| Unsloth | `python -m pip install -e '.[cuda,unsloth]'` |
+| PyTorch | `python -m pip install "bonsai-ptq-trainer[cuda]"` |
+| Transformers Trainer | `python -m pip install "bonsai-ptq-trainer[cuda,trainer]"` |
+| TRL | `python -m pip install "bonsai-ptq-trainer[cuda,trl]"` |
+| Unsloth | `python -m pip install "bonsai-ptq-trainer[cuda,unsloth]"` |
+
+For the base package, run `python -m pip install bonsai-ptq-trainer`. Check the installation with `bonsai-ptq --help`.
 
 Use separate environments for Unsloth and standalone TRL if you want the latest compatible releases of each.
 
