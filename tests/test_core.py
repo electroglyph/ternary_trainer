@@ -8,7 +8,9 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from bonsai_trainer import BonsaiForCausalLM, install_projection, normalize_token_gradients, parameter_groups
+from bonsai_trainer import (
+    BonsaiForCausalLM, install_projection, normalize_token_gradients, parameter_groups, projected_adamw,
+)
 from bonsai_trainer.codec import pack, unpack
 from bonsai_trainer.gguf import GGUF
 from bonsai_trainer.graph import delta_scan, tiled_to_grouped
@@ -202,6 +204,31 @@ def test_tiled_grad_and_embedding_duplicates(miniature):
     torch.testing.assert_close(got[2], 2 * single[2])
     torch.testing.assert_close(got[4], single[4])
     assert got[1].count_nonzero() == 0
+
+
+def test_transformers_trainer_update_and_reload(miniature, tmp_path):
+    pytest.importorskip("accelerate")
+    from transformers import Trainer, TrainingArguments
+
+    name = "blk.0.ffn_down.weight"
+    model = BonsaiForCausalLM(miniature, trainable=name, train_scales=False, precision="float32")
+    shadows = model.selected[name].shadows
+    before = shadows.detach().clone()
+    ids = [1, 2, 3, 4]
+    trainer = Trainer(
+        model=model,
+        args=TrainingArguments(
+            output_dir=str(tmp_path), use_cpu=True, report_to=[], max_steps=1,
+            save_steps=1, gradient_checkpointing=True, per_device_train_batch_size=1,
+        ),
+        train_dataset=[{"input_ids": ids, "labels": ids}],
+        optimizers=(projected_adamw(model), None),
+    )
+    trainer.train()
+    assert not torch.equal(before, shadows)
+    assert shadows.abs().max() <= 1
+    restored = BonsaiForCausalLM.from_pretrained(tmp_path / "checkpoint-1")
+    assert torch.equal(restored.selected[name].shadows, shadows)
 
 
 def test_graph_training_export_atomic_and_resume(miniature, tmp_path):

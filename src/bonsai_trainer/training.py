@@ -61,6 +61,53 @@ def install_projection(optimizer, model, *, clamp_shadows=True):
     return optimizer.register_step_post_hook(project)
 
 
+def projected_adamw(model, *, shadow_lr=0.003, scale_relative_lr=0.001, betas=(0.9, 0.99), eps=1e-8):
+    """Build AdamW with separate master learning rates and post-step projection."""
+    groups = parameter_groups(model, shadow_lr=shadow_lr, scale_relative_lr=scale_relative_lr)
+    if not groups:
+        raise ValueError("Select at least one trainable GGUF tensor")
+    optimizer = torch.optim.AdamW(groups, betas=betas, eps=eps, foreach=False, fused=False)
+    install_projection(optimizer, model)
+    return optimizer
+
+
+def make_unsloth_trainer(model, tokenizer, *, args, train_dataset, optimizer=None, **kwargs):
+    """Build UnslothTrainer for an already loaded PTQ1_0 model. Import unsloth first."""
+    from unsloth import UnslothTrainer
+
+    return _sft_trainer(UnslothTrainer, model, tokenizer, args, train_dataset, optimizer, kwargs)
+
+
+def make_sft_trainer(model, tokenizer, *, args, train_dataset, optimizer=None, **kwargs):
+    """Use TRL dataset preparation with Bonsai's packed causal loss."""
+    from transformers import Trainer
+    from trl import SFTTrainer
+
+    class BonsaiSFTTrainer(SFTTrainer):
+        # TRL's fused loss reads lm_head.weight directly, bypassing PackedWeight.
+        compute_loss = Trainer.compute_loss
+
+    return _sft_trainer(BonsaiSFTTrainer, model, tokenizer, args, train_dataset, optimizer, kwargs)
+
+
+def _sft_trainer(trainer_cls, model, tokenizer, args, train_dataset, optimizer, kwargs):
+    if args.packing or args.padding_free or args.eval_packing:
+        raise ValueError("Bonsai requires packing=False and padding_free=False")
+    if args.loss_type != "nll":
+        raise ValueError("Use loss_type='nll' with the packed Bonsai LM head")
+    if "optimizers" in kwargs or "optimizer_cls_and_kwargs" in kwargs:
+        raise ValueError("Pass a projected optimizer via optimizer= instead")
+    args.padding_free = False
+    if optimizer is None:
+        optimizer = projected_adamw(model, shadow_lr=args.learning_rate)
+    trainer = trainer_cls(
+        model=model, processing_class=tokenizer, args=args, train_dataset=train_dataset, **kwargs
+    )
+    # Some generated Unsloth trainers discard the optimizers constructor argument.
+    trainer.optimizer = optimizer
+    return trainer
+
+
 def target_count(labels, mask=None):
     valid = labels[:, 1:].ne(-100)
     if mask is not None:

@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
-from transformers import PretrainedConfig, PreTrainedModel
+from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from . import tokenizer as tokenizer_module
@@ -106,12 +106,16 @@ class BonsaiForCausalLM(PreTrainedModel):
         s = Shape.read(source.meta, scan_chunk)
         tmeta = source.meta
         config = BonsaiConfig(
+            name_or_path="bonsai_ptq1",
+            dtype=torch.float32,
             vocab_size=s.vocab, hidden_size=s.hidden, intermediate_size=s.ffn, num_hidden_layers=s.layers,
             num_attention_heads=s.heads, num_key_value_heads=s.kv_heads, max_position_embeddings=s.context,
             bos_token_id=tmeta["tokenizer.ggml.bos_token_id"], eos_token_id=tmeta["tokenizer.ggml.eos_token_id"],
             pad_token_id=tmeta["tokenizer.ggml.padding_token_id"],
         )
         super().__init__(config)
+        # SFTTrainer synchronizes tokenizer IDs here even for training-only models.
+        self.generation_config = GenerationConfig.from_model_config(config)
         self.source = source
         self.spec = s
         if isinstance(trainable, str):
