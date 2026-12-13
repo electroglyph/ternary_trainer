@@ -17,7 +17,53 @@ For the base package, run `python -m pip install bonsai-ptq-trainer`. Check the 
 
 Use separate environments for Unsloth and standalone TRL if you want the latest compatible releases of each.
 
-## Train for 10 steps
+## Train a removable LoRA adapter
+
+For the local checkout, install with `python -m pip install -e ".[cuda]"`. Set a positive `lora_rank` and choose packed projections by their exact GGUF names. The base codes and scales stay frozen. This example trains only on the assistant's prose and end token.
+
+```python
+from pathlib import Path
+from bonsai_trainer import BonsaiForCausalLM, projected_adamw
+
+source = Path.home() / "LLM/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"
+model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(
+    source, device="cuda",
+    trainable=["blk.63.ffn_up.weight", "blk.63.ffn_down.weight"],
+    lora_rank=16, lora_alpha=32, lora_dropout=0.05,
+)
+optimizer = projected_adamw(model, lora_lr=5e-5)
+prefix = tokenizer.apply_chat_template(
+    [{"role": "user", "content": "Write one line about a train."}],
+    tokenize=False, add_generation_prompt=True, enable_thinking=False,
+)
+batch = tokenizer(prefix + "The last train had left." + tokenizer.eos_token,
+                  add_special_tokens=False, return_tensors="pt").to("cuda")
+prompt_ids = tokenizer.encode(prefix, add_special_tokens=False)
+assert batch.input_ids[0, :len(prompt_ids)].tolist() == prompt_ids
+labels = batch.input_ids.clone()
+labels[:, :len(prompt_ids)] = -100
+model.train()
+optimizer.zero_grad()
+model(**batch, labels=labels).loss.backward()
+optimizer.step()
+model.save_pretrained("run/adapter")
+model.export_lora_gguf("run/writer.gguf")
+```
+
+The adapter adds `(alpha / rank) * B(A(dropout(x)))` on the original activation before the base's Hadamard rotation. B starts at zero. Alpha defaults to the rank and dropout defaults to zero. The optimizer updates only FP32 factors. TRL and Unsloth helpers use the training arguments' learning rate for LoRA. Embeddings and the Q4 draft layer are excluded. To train codes or scales, omit LoRA settings.
+
+Resume with `BonsaiForCausalLM.from_pretrained("run/adapter", device="cuda")` and restore optimizer state separately. Use `model.eval()` and `with model.disable_adapter():` for reference inference. This changes module state temporarily, so avoid concurrent calls and finish backpropagation before switching.
+
+The CLI detects LoRA checkpoints. Export writes a separate FP32 adapter GGUF. Keep the original model available. Verification checks the source hash and factors, and optional Prism checks run the original with the adapter attached.
+
+```bash
+bonsai-ptq diagnostics run/adapter
+bonsai-ptq export run/adapter run/writer.gguf
+bonsai-ptq verify run/adapter run/writer.gguf --prism ~/prism --torch-device cuda --mtp
+~/prism/build/bin/llama-cli -m ~/LLM/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf --lora run/writer.gguf
+```
+
+## Train GGUF weights directly for 10 steps
 
 Copy any one example into a fresh Python script and replace `/path/to/model.gguf` with your GGUF path. Each script loads the model and tokenizer, trains on two sample texts, and saves a checkpoint to `run/checkpoint`.
 
@@ -135,7 +181,7 @@ trainer.train()
 model.save_pretrained("run/checkpoint")
 ```
 
-Both SFT helpers use projected AdamW and expect padded batches with the default NLL loss. They train the selected GGUF weights directly. LoRA, cached generation and sequence packing are unsupported. Standalone TRL uses Bonsai's loss, so fused-head entropy and token accuracy metrics are unavailable.
+Both SFT helpers use projected AdamW and expect padded batches with the default NLL loss. They support both direct updates and native LoRA. Cached generation and sequence packing are unsupported. Standalone TRL uses Bonsai's loss, so fused-head entropy and token accuracy metrics are unavailable.
 
 ## Export the checkpoint
 

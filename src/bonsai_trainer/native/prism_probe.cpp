@@ -18,7 +18,7 @@ struct Session {
 int main(int argc, char ** argv) {
     try {
         if (argc < 5) {
-            throw std::runtime_error("usage: prism_probe model gpu_layers logits.f32 token... OR model 0 tokenize text");
+            throw std::runtime_error("usage: prism_probe model gpu_layers logits.f32 [--lora path] token... OR model 0 tokenize text");
         }
         const Session session;
         auto params = llama_model_default_params();
@@ -39,7 +39,16 @@ int main(int argc, char ** argv) {
             std::cout << '\n';
             return 0;
         }
-        const int n = argc - 4;
+        const bool use_lora = std::string(argv[4]) == "--lora";
+        const int first = use_lora ? 6 : 4;
+        if (argc <= first) { throw std::runtime_error("missing adapter or token IDs"); }
+        const int n = argc - first;
+        // The model owns the loaded adapter.
+        llama_adapter_lora * adapter = nullptr;
+        if (use_lora) {
+            adapter = llama_adapter_lora_init(model.get(), argv[5]);
+            if (!adapter) { throw std::runtime_error("LoRA load failed"); }
+        }
         auto context_params = llama_context_default_params();
         context_params.n_ctx = std::max(256, n);
         context_params.n_batch = n;
@@ -49,11 +58,15 @@ int main(int argc, char ** argv) {
         std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
             llama_init_from_model(model.get(), context_params), llama_free);
         if (!ctx) { throw std::runtime_error("context creation failed"); }
+        float scale = 1.0f;
+        if (adapter && llama_set_adapters_lora(ctx.get(), &adapter, 1, &scale) != 0) {
+            throw std::runtime_error("LoRA activation failed");
+        }
         llama_batch batch = llama_batch_init(n, 0, 1);
         std::ofstream result(argv[3], std::ios::binary);
         if (!result) { llama_batch_free(batch); throw std::runtime_error("cannot open logits output"); }
         for (int i = 0; i < n; ++i) {
-            batch.token[i] = std::stoi(argv[4 + i]);
+            batch.token[i] = std::stoi(argv[first + i]);
             batch.pos[i] = i;
             batch.n_seq_id[i] = 1;
             batch.seq_id[i][0] = 0;

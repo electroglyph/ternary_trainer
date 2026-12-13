@@ -66,6 +66,22 @@ class _Projection(torch.autograd.Function):
         return grad_x, grad_u, grad_s, None
 
 
+class LoRA(nn.Module):
+    """Low-rank residual in the original (pre-Hadamard) activation basis."""
+
+    def __init__(self, width, rows, rank, alpha, dropout):
+        super().__init__()
+        self.dropout = nn.Dropout(dropout)
+        self.a = nn.Linear(width, rank, bias=False, dtype=torch.float32)
+        self.b = nn.Linear(rank, rows, bias=False, dtype=torch.float32)
+        nn.init.zeros_(self.b.weight)
+        self.scale = alpha / rank
+        self.enabled = True
+
+    def forward(self, x):
+        return self.b(self.a(self.dropout(x.float()))) * self.scale
+
+
 class PackedWeight(nn.Module):
     def __init__(self, source, tensor, signs, block_size, *, train_codes, train_scales,
                  compute_dtype, tile_rows, resident, embedding=False):
@@ -80,6 +96,7 @@ class PackedWeight(nn.Module):
         self.tile_rows = tile_rows
         self.resident = resident
         self.embedding = embedding
+        self.lora = None
         self.register_buffer("signs", signs, persistent=False)
         self.register_buffer("packed", None, persistent=False)
         self.register_parameter("shadows", None)
@@ -124,7 +141,7 @@ class PackedWeight(nn.Module):
         stored = (trits * delta.astype(np.float32)[..., None]).reshape(end - start, self.width)
         return torch.from_numpy(stored).to(device=device, dtype=self.compute_dtype)
 
-    def forward(self, x, *, rotated=False):
+    def forward(self, x, *, rotated=False, original=None):
         if self.embedding:
             if self.shadows is None:
                 trits, delta = unpack(self.source.blocks(self.tensor)[x.detach().cpu().numpy()])
@@ -137,4 +154,9 @@ class PackedWeight(nn.Module):
         hidden = x if rotated else self.rotate(x)
         with torch.autocast(hidden.device.type, enabled=False):
             y = _Projection.apply(hidden.reshape(-1, self.width), self.shadows, self.scales, self)
-        return y.reshape(*x.shape[:-1], self.rows)
+            y = y.reshape(*x.shape[:-1], self.rows)
+            if self.lora is not None and self.lora.enabled:
+                if rotated and original is None:
+                    raise ValueError("LoRA needs the original input before rotation")
+                y = y + self.lora(original if rotated else x)
+        return y

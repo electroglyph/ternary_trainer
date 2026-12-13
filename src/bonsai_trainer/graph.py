@@ -73,9 +73,9 @@ class Block(nn.Module):
     def full_attention(self, x, angles):
         s = self.spec
         rotated = self.q.rotate(x)
-        q, gate = self.q(rotated, rotated=True).reshape(-1, s.heads, 2 * s.head_dim).chunk(2, -1)
-        k = self.k(rotated, rotated=True).reshape(-1, s.kv_heads, s.head_dim)
-        v = self.v(rotated, rotated=True).reshape_as(k)
+        q, gate = self.q(rotated, rotated=True, original=x).reshape(-1, s.heads, 2 * s.head_dim).chunk(2, -1)
+        k = self.k(rotated, rotated=True, original=x).reshape(-1, s.kv_heads, s.head_dim)
+        v = self.v(rotated, rotated=True, original=x).reshape_as(k)
         q = rope(rms(q, self.q_norm, s.eps), angles)
         k = rope(rms(k, self.k_norm, s.eps), angles)
         repeat = s.heads // s.kv_heads
@@ -89,8 +89,8 @@ class Block(nn.Module):
     def linear_attention(self, x):
         s = self.spec
         rotated = self.qkv.rotate(x)
-        raw = self.qkv(rotated, rotated=True)
-        z = self.z(rotated, rotated=True).reshape(len(x), s.value_heads, -1)
+        raw = self.qkv(rotated, rotated=True, original=x)
+        z = self.z(rotated, rotated=True, original=x).reshape(len(x), s.value_heads, -1)
         beta = F.linear(x, self.beta).sigmoid()
         decay = (F.softplus(F.linear(x, self.alpha) + self.dt) * self.decay).exp()
         windows = F.pad(raw, (0, 0, s.conv - 1, 0)).unfold(0, s.conv, 1)
@@ -121,7 +121,9 @@ class Block(nn.Module):
     def forward(self, x, angles):
         h = rms(x, self.attn_norm, self.spec.eps)
         x = x + (self.full_attention(h, angles) if self.full else self.linear_attention(h))
-        rotated = self.ffn_up.rotate(rms(x, self.post_attention_norm, self.spec.eps))
+        h = rms(x, self.post_attention_norm, self.spec.eps)
+        rotated = self.ffn_up.rotate(h)
         return x + self.ffn_down(
-            F.silu(self.ffn_gate(rotated, rotated=True)) * self.ffn_up(rotated, rotated=True)
+            F.silu(self.ffn_gate(rotated, rotated=True, original=h))
+            * self.ffn_up(rotated, rotated=True, original=h)
         )

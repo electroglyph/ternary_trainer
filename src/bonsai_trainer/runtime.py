@@ -41,19 +41,19 @@ class Prism:
         output = self._run([str(self.executable), str(path), "0", "tokenize", text]).stdout
         return [int(x) for x in output.split()]
 
-    def logits(self, path, token_ids, vocab):
+    def logits(self, path, token_ids, vocab, *, adapter=None):
         if not token_ids or len(token_ids) > 262144:
             raise ValueError("Expected a nonempty sequence of token IDs")
         with TemporaryDirectory() as directory:
             out = Path(directory) / "logits.f32"
             self._run([str(self.executable), str(path), str(self.gpu_layers), str(out),
-                       *(str(t) for t in token_ids)])
+                       *(["--lora", str(adapter)] if adapter else []), *(str(t) for t in token_ids)])
             values = np.fromfile(out, dtype="<f4").reshape(len(token_ids), vocab)
             if not np.isfinite(values).all():
                 raise ValueError("Nonfinite deployment logits")
             return torch.from_numpy(values)
 
-    def draft(self, path, prompt, *, generated=8):
+    def draft(self, path, prompt, *, generated=8, adapter=None):
         """One local, non-streaming MTP request with server-reported counters."""
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -64,6 +64,8 @@ class Prism:
             "-c", "256", "-np", "1", "--check-tensors",
             "--host", "127.0.0.1", "--port", str(port), "--spec-type", "draft-mtp",
         ]
+        if adapter:
+            command.extend(["--lora", str(adapter)])
         with TemporaryFile(mode="w+t") as log:
             with subprocess.Popen(command, stdout=log, stderr=log) as process:
                 try:

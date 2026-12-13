@@ -39,6 +39,9 @@ def checkpoint_metadata(model):
         "source": str(model.source.path),
         "sha256": model.source.digest(),
         "trainable": list(model.trainable_names),
+        "lora_rank": model.lora_rank,
+        "lora_alpha": model.lora_alpha,
+        "lora_dropout": model.lora_dropout,
         "train_codes": model.train_codes,
         "train_scales": model.train_scales,
         "precision": model.precision,
@@ -106,6 +109,8 @@ def _check_immutable(source, candidate, spans):
 @torch.no_grad()
 def verify(model, path):
     """Check the complete file against a quiescent checkpoint or model."""
+    if model.lora_rank:
+        return verify_lora(model, path)
     source = model.source
     candidate = GGUF(path)
     try:
@@ -152,6 +157,8 @@ def _patch_blocks(original, old_codes, codes, scales):
 @torch.no_grad()
 def export(model, destination, *, validate=None):
     """Call between optimizer steps while no thread is mutating the masters."""
+    if model.lora_rank:
+        raise ValueError("Use export_lora_gguf for a separate LoRA adapter")
     destination = Path(destination)
     if (destination.resolve() == model.source.path
             or (destination.exists() and destination.samefile(model.source.path))):
@@ -172,6 +179,65 @@ def export(model, destination, *, validate=None):
                     packed = _patch_blocks(original[start:end], old_codes, codes, d)
                     stream.write(packed.tobytes())
         report = verify(model, temp)
+        if validate is not None:
+            report["runtime"] = validate(temp)
+        return report
+
+    return _atomically_write(destination, write)
+
+
+def _lora_tensors(model):
+    for name, layer in model.selected.items():
+        yield name + ".lora_a", layer.lora.a.weight.detach().cpu().numpy()
+        yield name + ".lora_b", layer.lora.b.weight.detach().cpu().numpy()
+
+
+def verify_lora(model, path):
+    """Verify an FP32 Prism sidecar against its source and checkpoint."""
+    adapter = GGUF(path)
+    expected = {
+        "general.architecture": model.source.meta["general.architecture"],
+        "general.type": "adapter", "adapter.type": "lora",
+        "adapter.lora.alpha": float(np.float32(model.lora_alpha)),
+        "bonsai.source.sha256": model.source.digest(),
+    }
+    if any(adapter.meta.get(k) != v for k, v in expected.items()):
+        raise ValueError("LoRA adapter metadata mismatch")
+    if len(adapter.tensors) != 2 * len(model.selected):
+        raise ValueError("Unexpected LoRA tensor count")
+    for name, value in _lora_tensors(model):
+        if (name not in adapter.tensors or not np.isfinite(value).all()
+                or not np.array_equal(adapter.f32(adapter.tensors[name]), value)):
+            raise ValueError(f"Invalid LoRA tensor {name}")
+    return {"source_sha256": model.source.digest(), "gguf_sha256": adapter.digest(),
+            "rank": model.lora_rank, "tensors": len(adapter.tensors), "bytes": len(adapter.data)}
+
+
+def export_lora(model, destination, *, validate=None):
+    """Write a standalone Prism adapter without requantizing the base."""
+    if not model.lora_rank:
+        raise ValueError("No LoRA adapter is attached")
+    destination = Path(destination)
+    if destination.resolve() == model.source.path or (
+            destination.exists() and destination.samefile(model.source.path)):
+        raise ValueError("Choose a destination separate from the mapped source GGUF")
+    from gguf import GGUFWriter
+
+    def write(temp):
+        writer = GGUFWriter(temp, model.source.meta["general.architecture"])
+        try:
+            writer.add_type("adapter")
+            writer.add_string("adapter.type", "lora")
+            writer.add_float32("adapter.lora.alpha", model.lora_alpha)
+            writer.add_string("bonsai.source.sha256", model.source.digest())
+            for name, value in _lora_tensors(model):
+                writer.add_tensor(name, value)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+        finally:
+            writer.close()
+        report = verify_lora(model, temp)
         if validate is not None:
             report["runtime"] = validate(temp)
         return report

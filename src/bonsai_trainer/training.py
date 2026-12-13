@@ -20,11 +20,15 @@ def source_scale_median(source, name):
     return float(np.partition(positive, middle)[middle])
 
 
-def parameter_groups(model, *, shadow_lr=0.003, scale_relative_lr=0.001):
-    if any(not math.isfinite(lr) or lr < 0 for lr in (shadow_lr, scale_relative_lr)):
+def parameter_groups(model, *, shadow_lr=0.003, scale_relative_lr=0.001, lora_lr=5e-5):
+    if any(not math.isfinite(lr) or lr < 0 for lr in (shadow_lr, scale_relative_lr, lora_lr)):
         raise ValueError("Learning rates must be finite and nonnegative")
     groups = []
     for name, matrix in model.selected.items():
+        if matrix.lora is not None:
+            groups.append({"params": list(matrix.lora.parameters()), "lr": lora_lr, "weight_decay": 0.,
+                           "gguf_name": name, "master": "lora"})
+            continue
         if matrix.shadows.requires_grad:
             groups.append({"params": [matrix.shadows], "lr": shadow_lr, "weight_decay": 0.,
                            "gguf_name": name, "master": "trits"})
@@ -43,6 +47,8 @@ def install_projection(optimizer, model, *, clamp_shadows=True):
 
     bounds = []
     for name, matrix in model.selected.items():
+        if matrix.lora is not None:
+            bounds.extend((name, p, None) for p in matrix.lora.parameters() if id(p) in owned)
         if id(matrix.shadows) in owned:
             bounds.append((name, matrix.shadows, (-1, 1) if clamp_shadows else None))
         if id(matrix.scales) in owned:
@@ -61,9 +67,9 @@ def install_projection(optimizer, model, *, clamp_shadows=True):
     return optimizer.register_step_post_hook(project)
 
 
-def projected_adamw(model, *, shadow_lr=0.003, scale_relative_lr=0.001, betas=(0.9, 0.99), eps=1e-8):
+def projected_adamw(model, *, shadow_lr=0.003, scale_relative_lr=0.001, lora_lr=5e-5, betas=(0.9, 0.99), eps=1e-8):
     """Build AdamW with separate master learning rates and post-step projection."""
-    groups = parameter_groups(model, shadow_lr=shadow_lr, scale_relative_lr=scale_relative_lr)
+    groups = parameter_groups(model, shadow_lr=shadow_lr, scale_relative_lr=scale_relative_lr, lora_lr=lora_lr)
     if not groups:
         raise ValueError("Select at least one trainable GGUF tensor")
     optimizer = torch.optim.AdamW(groups, betas=betas, eps=eps, foreach=False, fused=False)
@@ -99,7 +105,7 @@ def _sft_trainer(trainer_cls, model, tokenizer, args, train_dataset, optimizer, 
         raise ValueError("Pass a projected optimizer via optimizer= instead")
     args.padding_free = False
     if optimizer is None:
-        optimizer = projected_adamw(model, shadow_lr=args.learning_rate)
+        optimizer = projected_adamw(model, shadow_lr=args.learning_rate, lora_lr=args.learning_rate)
     trainer = trainer_cls(
         model=model, processing_class=tokenizer, args=args, train_dataset=train_dataset, **kwargs
     )
@@ -135,10 +141,18 @@ def diagnostics(model, previous=None):
     from .codec import hard_tile, unpack
 
     if previous is not None and (previous.source.digest() != model.source.digest()
+                                 or previous.lora_rank != model.lora_rank
                                  or previous.trainable_names != model.trainable_names):
         raise ValueError("Diagnostics require the same source and trainable names")
     report = {}
     for name, m in model.selected.items():
+        if m.lora is not None:
+            a, b = m.lora.a.weight, m.lora.b.weight
+            # ||BA||_F from rank-sized Gram matrices, without materializing BA.
+            squared = ((b.T @ b) * (a @ a.T)).sum().clamp_min(0)
+            report[name] = {"rank": model.lora_rank, "alpha": model.lora_alpha,
+                            "delta_norm": squared.sqrt().item() * m.lora.scale}
+            continue
         history = np.zeros(3, dtype=np.int64)
         flips = changed = near = newly_zero = dead = flips_since_previous = 0
         movements, relative_scales = [], []

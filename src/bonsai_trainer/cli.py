@@ -52,18 +52,20 @@ def _diagnose(args):
 
 def _export(args):
     model = BonsaiForCausalLM.from_pretrained(args.checkpoint, source=args.source)
+    export = model.export_lora_gguf if model.lora_rank else model.export_ptq1_gguf
     if args.prism is None:
-        return model.export_ptq1_gguf(args.destination)
+        return export(args.destination)
     with TemporaryDirectory() as directory:
         prism = _prism(args, directory)
         ids = _token_ids(args, model)
 
         def deploy(path):
-            logits = prism.logits(path, ids, model.spec.vocab)
+            base, adapter = (model.source.path, path) if model.lora_rank else (path, None)
+            logits = prism.logits(base, ids, model.spec.vocab, adapter=adapter)
             return {"commit": prism.commit, "gpu_layers": prism.gpu_layers, "ids": ids,
-                    "finite_logit_rows": len(logits), "mtp": prism.draft(path, args.prompt) if args.mtp else None}
+                    "finite_logit_rows": len(logits), "mtp": prism.draft(base, args.prompt, adapter=adapter) if args.mtp else None}
 
-        return model.export_ptq1_gguf(args.destination, validate=deploy)
+        return export(args.destination, validate=deploy)
 
 
 def _verify(args):
@@ -74,34 +76,40 @@ def _verify(args):
     ids = _token_ids(args, model)
     with TemporaryDirectory() as directory:
         prism = _prism(args, directory)
-        paths = [model.source.path, args.candidate]
-        a, b = [prism.logits(path, ids, model.spec.vocab) for path in paths]
+        source_path = model.source.path
+        targets = [(source_path, None), (source_path, args.candidate) if model.lora_rank else (args.candidate, None)]
+        a, b = [prism.logits(path, ids, model.spec.vocab, adapter=adapter) for path, adapter in targets]
         report["runtime"] = {
             "commit": prism.commit, "gpu_layers": prism.gpu_layers, "prompt_token_ids": ids,
             "baseline_nll": sequence_nll(a, ids) / (len(ids) - 1),
             "candidate_nll": sequence_nll(b, ids) / (len(ids) - 1),
         }
         if args.mtp:
-            report["runtime"]["mtp"] = [prism.draft(path, args.prompt) for path in paths]
+            report["runtime"]["mtp"] = [prism.draft(path, args.prompt, adapter=adapter) for path, adapter in targets]
         if args.torch_device is not None:
             x = torch.tensor([ids], device=args.torch_device)
             model.to(args.torch_device).eval()
             with torch.no_grad():
                 expected = model(x).logits[0].cpu()
             precision, tile_rows, scan_chunk, vocab = model.precision, model.tile_rows, model.spec.scan_chunk, model.spec.vocab
-            del model
-            if x.is_cuda:
-                torch.cuda.empty_cache()
-            imported = BonsaiForCausalLM(args.candidate, precision=precision, tile_rows=tile_rows,
-                                         scan_chunk=scan_chunk).to(args.torch_device).eval()
-            with torch.no_grad():
-                actual = imported(x).logits[0].cpu()
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            report["runtime"]["same_torch_reimport_exact"] = True
+            if model.lora_rank:
+                # verify_lora already compared each exported factor to this checkpoint.
+                actual = expected
+                del model
+            else:
+                del model
+                if x.is_cuda:
+                    torch.cuda.empty_cache()
+                imported = BonsaiForCausalLM(args.candidate, precision=precision, tile_rows=tile_rows,
+                                             scan_chunk=scan_chunk).to(args.torch_device).eval()
+                with torch.no_grad():
+                    actual = imported(x).logits[0].cpu()
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                report["runtime"]["same_torch_reimport_exact"] = True
+                del imported
             report["runtime"]["candidate_prism_parity"] = compare_logits(b, actual)
-            source = BonsaiForCausalLM(paths[0], precision=precision, tile_rows=tile_rows,
+            source = BonsaiForCausalLM(source_path, precision=precision, tile_rows=tile_rows,
                                        scan_chunk=scan_chunk)
-            del imported
             if x.is_cuda:
                 torch.cuda.empty_cache()
             with torch.no_grad():
@@ -125,7 +133,16 @@ def _evaluate(args):
         raise ValueError("Evaluation fixture is empty")
     if not isfinite(args.minimum_nll_gain) or args.minimum_nll_gain < 0:
         raise ValueError("The declared minimum NLL gain must be nonnegative")
-    vocab = len(GGUF(args.source).meta["tokenizer.ggml.tokens"])
+    source = GGUF(args.source)
+    vocab = len(source.meta["tokenizer.ggml.tokens"])
+    candidate = GGUF(args.candidate)
+    targets = [(args.source, None)]
+    if candidate.meta.get("adapter.type") == "lora":
+        if candidate.meta.get("bonsai.source.sha256") != source.digest():
+            raise ValueError("LoRA adapter source SHA-256 mismatch")
+        targets.append((args.source, args.candidate))
+    else:
+        targets.append((args.candidate, None))
     groups = {}
     examples = []
     with TemporaryDirectory() as directory:
@@ -136,8 +153,8 @@ def _evaluate(args):
                 raise ValueError(f"Invalid evaluation IDs in row {i + 1}")
             group = row.get("group", i)
             base, trained = [
-                sequence_nll(prism.logits(model, ids, vocab), ids)
-                for model in (args.source, args.candidate)
+                sequence_nll(prism.logits(model, ids, vocab, adapter=adapter), ids)
+                for model, adapter in targets
             ]
             n = len(ids) - 1
             examples.append({"group": group, "targets": n, "source_nll": base, "candidate_nll": trained})

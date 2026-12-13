@@ -206,14 +206,20 @@ def test_tiled_grad_and_embedding_duplicates(miniature):
     assert got[1].count_nonzero() == 0
 
 
-def test_transformers_trainer_update_and_reload(miniature, tmp_path):
+@pytest.mark.parametrize("rank", [0, 4])
+def test_transformers_trainer_update_and_reload(miniature, tmp_path, rank):
     pytest.importorskip("accelerate")
     from transformers import Trainer, TrainingArguments
 
     name = "blk.0.ffn_down.weight"
-    model = BonsaiForCausalLM(miniature, trainable=name, train_scales=False, precision="float32")
-    shadows = model.selected[name].shadows
-    before = shadows.detach().clone()
+    model = BonsaiForCausalLM(miniature, trainable=name, train_scales=False, precision="float32", lora_rank=rank)
+
+    def trained_weight(m):
+        layer = m.selected[name]
+        return layer.lora.b.weight if rank else layer.shadows
+
+    weight = trained_weight(model)
+    before = weight.detach().clone()
     ids = [1, 2, 3, 4]
     trainer = Trainer(
         model=model,
@@ -225,10 +231,11 @@ def test_transformers_trainer_update_and_reload(miniature, tmp_path):
         optimizers=(projected_adamw(model), None),
     )
     trainer.train()
-    assert not torch.equal(before, shadows)
-    assert shadows.abs().max() <= 1
+    assert not torch.equal(before, weight)
+    if not rank:
+        assert weight.abs().max() <= 1
     restored = BonsaiForCausalLM.from_pretrained(tmp_path / "checkpoint-1")
-    assert torch.equal(restored.selected[name].shadows, shadows)
+    assert torch.equal(trained_weight(restored), weight)
 
 
 def test_graph_training_export_atomic_and_resume(miniature, tmp_path):
@@ -321,3 +328,73 @@ def test_bfloat16_shadow_gradient_uses_compute_operands(miniature):
     matrix(x, rotated=True).backward(dy)
     g = (dy.bfloat16().float().T @ x.bfloat16().float()).reshape_as(matrix.shadows)
     torch.testing.assert_close(matrix.shadows.grad, g * matrix.scales.half().float().unsqueeze(-1))
+
+
+def test_lora_checkpoint_and_sidecar(miniature, tmp_path):
+    from bonsai_trainer import diagnostics
+
+    names = ["blk.0.attn_qkv.weight", "blk.0.ffn_up.weight", "blk.1.attn_q.weight", "blk.1.ffn_down.weight"]
+    model = BonsaiForCausalLM(miniature, trainable=names, lora_rank=4, lora_alpha=8,
+                             lora_dropout=0.05, precision="float32")
+    ids = torch.tensor([[1, 2, 3, 4, 5]])
+    base = BonsaiForCausalLM(miniature, precision="float32")(ids).logits
+    assert torch.equal(model(ids).logits, base)
+    assert all(m.shadows is None and m.scales is None for m in model.selected.values())
+    assert all(".lora." in key for key in model.state_dict())
+    optimizer = projected_adamw(model, lora_lr=0.001)
+    assert all(g["lr"] == 0.001 for g in optimizer.param_groups)
+    model.gradient_checkpointing_enable()
+    model.train()
+    for _ in range(2):
+        optimizer.zero_grad()
+        model(ids, labels=ids).loss.backward()
+        optimizer.step()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
+    assert all(d["delta_norm"] > 0 for d in diagnostics(model).values())
+    model.eval()
+    expected = model(ids).logits
+    assert not torch.equal(expected, base)
+    with model.disable_adapter():
+        with model.disable_adapter():
+            assert torch.equal(model(ids).logits, base)
+        assert torch.equal(model(ids).logits, base)
+    assert torch.equal(model(ids).logits, expected)
+    model.save_pretrained(tmp_path)
+    restored = BonsaiForCausalLM.from_pretrained(tmp_path).eval()
+    assert restored.lora_dropout == 0.05
+    assert torch.equal(restored(ids).logits, expected)
+    dest = tmp_path / "writer.gguf"
+    assert restored.export_lora_gguf(dest) == verify(model, dest)
+    with pytest.raises(ValueError, match="separate"):
+        model.export_lora_gguf(miniature)
+    with pytest.raises(ValueError, match="export_lora"):
+        model.export_ptq1_gguf(dest)
+    with torch.no_grad():
+        model.selected[names[0]].lora.b.weight.add_(1)
+    with pytest.raises(ValueError, match="Invalid LoRA"):
+        verify(model, dest)
+
+
+def test_lora_unrotated_input(miniature):
+    name = "blk.0.ffn_gate.weight"
+    model = BonsaiForCausalLM(miniature, trainable=name, lora_rank=4, lora_alpha=6, precision="float32")
+    layer = model.selected[name]
+    x = torch.randn(3, layer.width)
+    with model.disable_adapter():
+        base = layer(x)
+    with torch.no_grad():
+        layer.lora.b.weight.normal_()
+    expected = base + 1.5 * F.linear(F.linear(x, layer.lora.a.weight), layer.lora.b.weight)
+    torch.testing.assert_close(layer(x), expected)
+    torch.testing.assert_close(layer(layer.rotate(x), rotated=True, original=x), expected)
+    with pytest.raises(ValueError, match="original"):
+        layer(layer.rotate(x), rotated=True)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"lora_rank": -1}, {"lora_alpha": 2}, {"lora_rank": 4, "train_codes": True},
+    {"lora_rank": 4, "lora_dropout": 1}, {"lora_rank": 4, "lora_alpha": float("nan")},
+])
+def test_invalid_lora(miniature, kwargs):
+    with pytest.raises(ValueError):
+        BonsaiForCausalLM(miniature, trainable="blk.0.ffn_up.weight", **kwargs)
