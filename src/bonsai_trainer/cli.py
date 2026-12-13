@@ -162,6 +162,8 @@ def _evaluate(args):
             raise ValueError("LoRA adapter source SHA-256 mismatch")
         targets.append((args.source, args.candidate))
     else:
+        if candidate.meta.get("tokenizer.ggml.tokens") != source.meta["tokenizer.ggml.tokens"]:
+            raise ValueError("Candidate token IDs do not match the reference vocabulary")
         targets.append((args.candidate, None))
     groups = {}
     examples = []
@@ -169,17 +171,30 @@ def _evaluate(args):
         prism = _prism(args, directory)
         for i, row in enumerate(data):
             ids = row["input_ids"]
-            if len(ids) < 2 or any(type(t) is not int or not 0 <= t < vocab for t in ids):
+            if not isinstance(ids, list) or len(ids) < 2 or any(type(t) is not int or not 0 <= t < vocab for t in ids):
                 raise ValueError(f"Invalid evaluation IDs in row {i + 1}")
+            labels = row.get("labels", ids)
+            if (not isinstance(labels, list) or len(labels) != len(ids)
+                    or any(type(y) is not int or y not in (-100, x) for x, y in zip(ids, labels))):
+                raise ValueError(f"Expected input IDs or -100 in labels at row {i + 1}")
+            valid = np.asarray(labels[1:]) != -100
+            if "attention_mask" in row and row["attention_mask"] != [1] * len(ids):
+                raise ValueError("Remove padding before Prism evaluation")
+            n = int(valid.sum())
+            if not n:
+                raise ValueError(f"No supervised targets at row {i + 1}")
             group = row.get("group", i)
+            if type(group) not in (str, int):
+                raise ValueError(f"Expected a string or integer group at row {i + 1}")
+            # A default row index must never merge with an explicit numeric group.
+            unit_key = ("group" in row, group)
             base, trained = [
-                sequence_nll(prism.logits(model, ids, vocab, adapter=adapter), ids)
+                prism.token_nll(model, ids, adapter=adapter)[valid].sum().item()
                 for model, adapter in targets
             ]
-            n = len(ids) - 1
             examples.append({"group": group, "targets": n, "source_nll": base, "candidate_nll": trained})
-            groups.setdefault(group, np.zeros(3))
-            groups[group] += [base, trained, n]
+            groups.setdefault(unit_key, np.zeros(3))
+            groups[unit_key] += [base, trained, n]
         commit = prism.commit
     unit = np.stack(list(groups.values()))
     before, after, n = unit.sum(0)

@@ -45,6 +45,7 @@ def install_projection(optimizer, model, *, clamp_shadows=True):
         raise ValueError("Use a non-fused optimizer so AMP skips suppress post-step projection")
     owned = {id(p) for group in optimizer.param_groups for p in group["params"]}
 
+    adapters = [(matrix, matrix.lora) for matrix in model.selected.values() if matrix.lora is not None]
     bounds = []
     for name, matrix in model.selected.items():
         if matrix.lora is not None:
@@ -56,6 +57,8 @@ def install_projection(optimizer, model, *, clamp_shadows=True):
 
     @torch.no_grad()
     def project(_optimizer, _args, _kwargs):
+        if any(matrix.lora is not original for matrix, original in adapters):
+            raise RuntimeError("Adapter parameters changed. Rebuild the optimizer after NB-LoRA calibration.")
         active = [(name, p, clip) for name, p, clip in bounds if p.grad is not None]
         for name, p, _ in active:
             if not torch.isfinite(p).all().item():
@@ -75,6 +78,24 @@ def projected_adamw(model, *, shadow_lr=0.003, scale_relative_lr=0.001, lora_lr=
     optimizer = torch.optim.AdamW(groups, betas=betas, eps=eps, foreach=False, fused=False)
     install_projection(optimizer, model)
     return optimizer
+
+
+class CausalLabelCollator:
+    """Mask unpredicted positions before Trainer counts targets across microbatches."""
+
+    def __init__(self, collator):
+        self.collator = collator
+
+    def __call__(self, examples):
+        batch = self.collator(examples)
+        if "labels" in batch:
+            labels = batch["labels"].clone()
+            labels[:, 0] = -100
+            if "attention_mask" in batch:
+                mask = batch["attention_mask"].bool()
+                labels[:, 1:].masked_fill_(~(mask[:, 1:] & mask[:, :-1]), -100)
+            batch["labels"] = labels
+        return batch
 
 
 def make_unsloth_trainer(model, tokenizer, *, args, train_dataset, optimizer=None, **kwargs):
@@ -110,6 +131,7 @@ def _sft_trainer(trainer_cls, model, tokenizer, args, train_dataset, optimizer, 
         model=model, processing_class=tokenizer, args=args, train_dataset=train_dataset, **kwargs
     )
     # Some generated Unsloth trainers discard the optimizers constructor argument.
+    trainer.data_collator = CausalLabelCollator(trainer.data_collator)
     trainer.optimizer = optimizer
     return trainer
 

@@ -13,7 +13,7 @@ def unpack(blocks):
     def planes(lanes, count):
         factors = 3 ** np.arange(count, dtype=np.uint16)
         digits = ((lanes[..., None, :] * factors[:, None]) & 255) * 3 // 256
-        return digits.astype(np.int8).reshape(*lanes.shape[:-1], -1) - 1
+        return digits.astype(np.int8).reshape(*lanes.shape[:-1], count * lanes.shape[-1]) - 1
 
     trits = np.concatenate(
         (planes(payload[..., :16], 5), planes(payload[..., 16:24], 5),

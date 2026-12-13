@@ -142,9 +142,11 @@ model.save_pretrained("run/checkpoint")
 
 ### Transformers Trainer
 
+Wrap the collator with `CausalLabelCollator` so Trainer counts only predictable targets across gradient accumulation steps, including left-padded batches and older Transformers versions that count the first label. The SFT helpers apply this automatically. For prompt–completion data, use an inner collator that preserves your prompt masks. The language-modeling collator below builds fresh labels for plain text.
+
 ```python
 from transformers import DataCollatorForLanguageModeling, Trainer, TrainingArguments
-from bonsai_trainer import BonsaiForCausalLM, projected_adamw
+from bonsai_trainer import BonsaiForCausalLM, CausalLabelCollator, projected_adamw
 
 model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(
     "/path/to/model.gguf",
@@ -158,7 +160,7 @@ trainer = Trainer(
     model=model,
     args=TrainingArguments(output_dir="run", max_steps=10, logging_steps=1, report_to="none"),
     train_dataset=[tokenizer(text) for text in texts],
-    data_collator=DataCollatorForLanguageModeling(tokenizer, mlm=False),
+    data_collator=CausalLabelCollator(DataCollatorForLanguageModeling(tokenizer, mlm=False)),
     optimizers=(projected_adamw(model), None),
 )
 trainer.train()
@@ -241,6 +243,16 @@ The FP32 training weights can move for many steps before any ternary code flips.
 To reload the weights, use `BonsaiForCausalLM.from_pretrained("run/checkpoint", device="cuda")`. Pass `source="/new/path/model.gguf"` if you moved the original file. For a full training resume, also restore your optimizer, scheduler and data position.
 
 Run `bonsai-ptq --help` for all commands, including Prism runtime verification and paired evaluation.
+
+## Evaluate held-out tokens with Prism
+
+Use `bonsai-ptq evaluate base.gguf writer.gguf heldout.jsonl --prism ~/prism --minimum-nll-gain 0` to compare a full model or adapter to its source. Provide one unpadded sequence per line. The probe scores next tokens in bounded chunks. The first position has no preceding prediction.
+
+```json
+{"input_ids":[10,11,12,13,14],"labels":[-100,-100,-100,13,14],"group":"story-7"}
+```
+
+Omit `labels` to score the whole sequence. To score a completion, copy the input IDs and replace ignored tokens with `-100`. Provide a common string or integer `group` for related examples so the confidence interval resamples them together. Ungrouped examples are independent.
 
 ## License
 

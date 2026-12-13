@@ -98,7 +98,7 @@ class Shape:
 class BonsaiForCausalLM(PreTrainedModel):
     config_class = BonsaiConfig
     supports_gradient_checkpointing = True
-    accepts_loss_kwargs = False
+    accepts_loss_kwargs = True
 
     def __init__(self, source, *, trainable=(), train_codes=None, train_scales=None,
                  lora_rank=0, lora_alpha=None, lora_dropout=0.0,
@@ -285,7 +285,7 @@ class BonsaiForCausalLM(PreTrainedModel):
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, labels=None,
                 use_cache=None, past_key_values=None, return_dict=None, inputs_embeds=None,
-                output_attentions=None, output_hidden_states=None):
+                output_attentions=None, output_hidden_states=None, num_items_in_batch=None):
         if use_cache or past_key_values is not None or inputs_embeds is not None:
             raise ValueError("Use token IDs and full sequences with use_cache=False")
         if output_attentions or output_hidden_states:
@@ -334,7 +334,19 @@ class BonsaiForCausalLM(PreTrainedModel):
                 targets = labels[:, 1:].masked_fill(~(mask[:, 1:] & mask[:, :-1]), -100)
                 valid = targets.ne(-100)
                 if valid.any():
-                    loss = F.cross_entropy(logits[:, :-1][valid], targets[valid])
+                    supervised = targets[valid]
+                    if (supervised < 0).any() or (supervised >= self.spec.vocab).any():
+                        raise ValueError("Label outside vocabulary (use -100 for ignored targets)")
+                    scores = logits[:, :-1][valid]
+                    if num_items_in_batch is None:
+                        loss = F.cross_entropy(scores, supervised)
+                    else:
+                        # Trainer supplies the number of predicted tokens across
+                        # the entire accumulation window, possibly across ranks.
+                        count = torch.as_tensor(num_items_in_batch, device=scores.device)
+                        if count.numel() != 1 or not torch.isfinite(count) or count <= 0:
+                            raise ValueError("Expected a positive token count for nonempty labels")
+                        loss = F.cross_entropy(scores, supervised, reduction="sum") / count.reshape(())
                 else:
                     loss = logits.sum() * 0
                     if not loss.requires_grad:

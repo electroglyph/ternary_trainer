@@ -52,15 +52,25 @@ def checkpoint_metadata(model):
     }
 
 
+def _validate_state(model, state):
+    expected = model.state_dict()
+    if set(state) != set(expected):
+        raise ValueError("Expected a complete FP32 master state")
+    for name, value in state.items():
+        if value.dtype != torch.float32 or value.shape != expected[name].shape:
+            raise ValueError(f"Expected FP32 tensor {name} with shape {tuple(expected[name].shape)}")
+        # Validate large CPU masters in chunks without allocating a full-size mask.
+        for chunk in value.split(max(1, (1 << 22) // value[0].numel())):
+            if not torch.isfinite(chunk).all():
+                raise ValueError(f"Nonfinite checkpoint tensor {name}")
+
+
 def save_checkpoint(model, directory, state_dict=None):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     state = model.state_dict() if state_dict is None else state_dict
-    if set(state) != set(model.state_dict()):
-        raise ValueError("Expected a complete FP32 master state")
     tensors = {name: value.detach().to(device="cpu", copy=True).contiguous() for name, value in state.items()}
-    if any(value.dtype != torch.float32 for value in tensors.values()):
-        raise ValueError("Checkpoint masters must be FP32")
+    _validate_state(model, tensors)
     metadata = checkpoint_metadata(model)
     model.config.save_pretrained(directory)
     _atomically_write(directory / "model.safetensors", lambda p: save_file(
@@ -91,8 +101,7 @@ def load_checkpoint(cls, directory, *, source=None, device=None, **overrides):
             from .nb_lora import restore_nb_lora
             restore_nb_lora(model, nb_config)
         state = {name: handle.get_tensor(name) for name in handle.keys()}
-    if any(w.dtype != torch.float32 for w in state.values()):
-        raise ValueError("Checkpoint masters must be FP32")
+    _validate_state(model, state)
     model.load_state_dict(state, strict=True)
     return model if device is None else model.to(device)
 
@@ -193,7 +202,9 @@ def export(model, destination, *, validate=None):
 
 def _lora_tensors(model):
     for name, layer in model.selected.items():
-        yield name + ".lora_a", layer.lora.effective_a(cpu=True).detach().contiguous().numpy()
+        with torch.no_grad(), torch.autocast("cpu", enabled=False):
+            a = layer.lora.effective_a(cpu=True).contiguous().numpy()
+        yield name + ".lora_a", a
         yield name + ".lora_b", layer.lora.b.weight.detach().cpu().numpy()
 
 

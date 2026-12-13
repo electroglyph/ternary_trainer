@@ -31,8 +31,8 @@ class Prism:
         ])
 
     @staticmethod
-    def _run(command):
-        out = subprocess.run(command, capture_output=True, text=True, check=False)
+    def _run(command, *, stdin=None):
+        out = subprocess.run(command, input=stdin, capture_output=True, text=True, check=False)
         if out.returncode:
             raise RuntimeError(f"{command[0]} exited {out.returncode}\n{out.stderr[-10000:]}")
         return out
@@ -41,17 +41,28 @@ class Prism:
         output = self._run([str(self.executable), str(path), "0", "tokenize", text]).stdout
         return [int(x) for x in output.split()]
 
-    def logits(self, path, token_ids, vocab, *, adapter=None):
-        if not token_ids or len(token_ids) > 262144:
+    def _predict(self, path, token_ids, adapter, mode):
+        if not 0 < len(token_ids) <= 262144:
             raise ValueError("Expected a nonempty sequence of token IDs")
         with TemporaryDirectory() as directory:
-            out = Path(directory) / "logits.f32"
+            out = Path(directory) / "predictions"
             self._run([str(self.executable), str(path), str(self.gpu_layers), str(out),
-                       *(["--lora", str(adapter)] if adapter else []), *(str(t) for t in token_ids)])
-            values = np.fromfile(out, dtype="<f4").reshape(len(token_ids), vocab)
+                       *(["--lora", str(adapter)] if adapter else []), mode],
+                      stdin=" ".join(map(str, token_ids)))
+            values = np.fromfile(out, dtype="<f4" if mode == "logits" else "<f8")
             if not np.isfinite(values).all():
-                raise ValueError("Nonfinite deployment logits")
-            return torch.from_numpy(values)
+                raise ValueError("Nonfinite deployment predictions")
+            return values
+
+    def logits(self, path, token_ids, vocab, *, adapter=None):
+        values = self._predict(path, token_ids, adapter, "logits")
+        return torch.from_numpy(values.reshape(len(token_ids), vocab))
+
+    def token_nll(self, path, token_ids, *, adapter=None):
+        """Score adjacent tokens without materializing sequence-by-vocabulary logits."""
+        if len(token_ids) < 2:
+            raise ValueError("Expected at least two evaluation tokens")
+        return self._predict(path, token_ids, adapter, "nll").reshape(len(token_ids) - 1)
 
     def draft(self, path, prompt, *, generated=8, adapter=None):
         """One local, non-streaming MTP request with server-reported counters."""
@@ -104,6 +115,10 @@ class Prism:
 
 
 def compare_logits(reference, candidate):
+    if reference.shape != candidate.shape or not reference.numel():
+        raise ValueError("Expected matching nonempty logit shapes")
+    if not torch.isfinite(reference).all() or not torch.isfinite(candidate).all():
+        raise ValueError("Nonfinite logits cannot be used for parity verification")
     a, b = F.log_softmax(reference.double(), -1), F.log_softmax(candidate.double(), -1)
     return {
         "mean_kl": (a.exp() * (a - b)).sum(-1).mean().item(),

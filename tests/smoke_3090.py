@@ -75,6 +75,10 @@ def main():
     x = torch.tensor([ids], device="cuda")
     single = torch.tensor([ids[:1]], device="cuda")
     prism_base = prism.logits(args.source, ids, model.spec.vocab)
+    scored = prism.token_nll(args.source, ids)
+    expected_nll = F.cross_entropy(prism_base[:-1].double(), torch.tensor(ids[1:]), reduction="none")
+    torch.testing.assert_close(torch.from_numpy(scored), expected_nll, rtol=1e-7, atol=1e-7)
+    mark("native_nll_parity", "per-token NLL matches full logits")
     model.eval()
     with torch.no_grad():
         base = model(x, labels=x)

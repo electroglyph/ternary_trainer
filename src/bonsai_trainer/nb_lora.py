@@ -69,6 +69,8 @@ class _Moments:
 
     def add(self, rows):
         rows = rows.detach().to(device="cpu", dtype=torch.float32)
+        if not torch.isfinite(rows).all():
+            raise ValueError("Nonfinite calibration activations")
         self.count += len(rows)
         if self.gram is None and self.count <= min(self.width // 2, 1024):
             self.rows.append(rows)
@@ -82,6 +84,8 @@ class _Moments:
         self.gram.addmm_(rows.T, rows)
 
     def solve(self, energy):
+        if self.gram is not None and not torch.isfinite(self.gram).all():
+            raise ValueError("Nonfinite activation Gram matrix")
         if self.gram is None:
             _, singular, vt = torch.linalg.svd(torch.cat(self.rows), full_matrices=False)
             values, vectors = singular.double().square(), vt.T
@@ -194,6 +198,9 @@ def nb_lora_residual_energy(model, examples):
     return report
 
 
+# Inference tensors cannot participate in a later training graph. An outer
+# inference_mode is common when generating the calibration traces.
+@torch.inference_mode(False)
 @torch.no_grad()
 def calibrate_nb_lora(model, examples, *, energy=0.99):
     """Convert fresh LoRA projections in place, before constructing the optimizer.

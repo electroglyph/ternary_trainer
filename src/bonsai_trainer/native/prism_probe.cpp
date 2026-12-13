@@ -18,7 +18,7 @@ struct Session {
 int main(int argc, char ** argv) {
     try {
         if (argc < 5) {
-            throw std::runtime_error("usage: prism_probe model gpu_layers logits.f32 [--lora path] token... OR model 0 tokenize text");
+            throw std::runtime_error("usage: prism_probe model gpu_layers output [--lora path] logits|nll < tokens OR model 0 tokenize text");
         }
         const Session session;
         auto params = llama_model_default_params();
@@ -41,8 +41,17 @@ int main(int argc, char ** argv) {
         }
         const bool use_lora = std::string(argv[4]) == "--lora";
         const int first = use_lora ? 6 : 4;
-        if (argc <= first) { throw std::runtime_error("missing adapter or token IDs"); }
-        const int n = argc - first;
+        if (argc != first + 1) { throw std::runtime_error("missing output mode"); }
+        const bool nll = std::string(argv[first]) == "nll";
+        if (!nll && std::string(argv[first]) != "logits") { throw std::runtime_error("invalid output mode"); }
+        std::vector<llama_token> ids;
+        for (llama_token id; std::cin >> id;) {
+            if (id < 0 || id >= n_vocab) { throw std::runtime_error("token outside vocabulary"); }
+            ids.push_back(id);
+        }
+        if (!std::cin.eof() || ids.empty()) { throw std::runtime_error("invalid token IDs"); }
+        const int n = static_cast<int>(ids.size());
+        const int chunk = std::min(n, 256);
         // The model owns the loaded adapter.
         llama_adapter_lora * adapter = nullptr;
         if (use_lora) {
@@ -51,8 +60,8 @@ int main(int argc, char ** argv) {
         }
         auto context_params = llama_context_default_params();
         context_params.n_ctx = std::max(256, n);
-        context_params.n_batch = n;
-        context_params.n_ubatch = n;
+        context_params.n_batch = chunk;
+        context_params.n_ubatch = chunk;
         context_params.n_threads = 8;
         context_params.n_threads_batch = 8;
         std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
@@ -66,7 +75,7 @@ int main(int argc, char ** argv) {
         std::ofstream result(argv[3], std::ios::binary);
         if (!result) { llama_batch_free(batch); throw std::runtime_error("cannot open logits output"); }
         for (int i = 0; i < n; ++i) {
-            batch.token[i] = std::stoi(argv[first + i]);
+            batch.token[i] = ids[i];
             batch.pos[i] = i;
             batch.n_seq_id[i] = 1;
             batch.seq_id[i][0] = 0;
@@ -75,7 +84,6 @@ int main(int argc, char ** argv) {
 
         // Prefill and then use the same live context for three decode calls.
         const int prefill = std::max(1, n - 3);
-        batch.n_tokens = prefill;
         auto decode = [&](llama_batch rows) {
             if (llama_decode(ctx.get(), rows) != 0) { throw std::runtime_error("decode failed"); }
             for (int i = 0; i < rows.n_tokens; ++i) {
@@ -83,26 +91,37 @@ int main(int argc, char ** argv) {
                 if (!logits || !std::all_of(logits, logits + n_vocab, [](float x) { return std::isfinite(x); })) {
                     throw std::runtime_error("missing or nonfinite logits");
                 }
-                result.write(reinterpret_cast<const char *>(logits), n_vocab * sizeof(float));
+                if (nll) {
+                    const int next = rows.pos[i] + 1;
+                    if (next == n) { continue; }
+                    const double peak = *std::max_element(logits, logits + n_vocab);
+                    double total = 0;
+                    for (int j = 0; j < n_vocab; ++j) { total += std::exp(logits[j] - peak); }
+                    const double loss = (peak - logits[ids[next]]) + std::log(total);
+                    result.write(reinterpret_cast<const char *>(&loss), sizeof(loss));
+                } else {
+                    result.write(reinterpret_cast<const char *>(logits), n_vocab * sizeof(float));
+                }
             }
         };
         try {
-            decode(batch);
-            for (int i = prefill; i < n; ++i) {
+            for (int i = 0; i < n;) {
                 llama_batch row = batch;
-                row.n_tokens = 1;
+                row.n_tokens = i < prefill ? std::min(chunk, prefill - i) : 1;
                 row.token += i;
                 row.pos += i;
                 row.n_seq_id += i;
                 row.seq_id += i;
                 row.logits += i;
                 decode(row);
+                i += row.n_tokens;
             }
         } catch (...) {
             llama_batch_free(batch);
             throw;
         }
         llama_batch_free(batch);
+        result.close();
         return result ? 0 : 1;
     } catch (const std::exception & e) {
         std::cerr << e.what() << '\n';
