@@ -147,11 +147,13 @@ def diagnostics(model, previous=None):
     report = {}
     for name, m in model.selected.items():
         if m.lora is not None:
-            a, b = m.lora.a.weight, m.lora.b.weight
+            a, b = m.lora.effective_a(), m.lora.b.weight
             # ||BA||_F from rank-sized Gram matrices, without materializing BA.
             squared = ((b.T @ b) * (a @ a.T)).sum().clamp_min(0)
             report[name] = {"rank": model.lora_rank, "alpha": model.lora_alpha,
                             "delta_norm": squared.sqrt().item() * m.lora.scale}
+            if model.nb_lora is not None:
+                report[name].update(model.nb_lora["modules"][name])
             continue
         history = np.zeros(3, dtype=np.int64)
         flips = changed = near = newly_zero = dead = flips_since_previous = 0

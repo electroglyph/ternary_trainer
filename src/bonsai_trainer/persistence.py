@@ -36,6 +36,7 @@ def _atomically_write(path, write):
 def checkpoint_metadata(model):
     return {
         "version": _VERSION,
+        **({"nb_lora": model.nb_lora} if model.nb_lora is not None else {}),
         "source": str(model.source.path),
         "sha256": model.source.digest(),
         "trainable": list(model.trainable_names),
@@ -84,7 +85,11 @@ def load_checkpoint(cls, directory, *, source=None, device=None, **overrides):
             raise TypeError(f"Unsupported checkpoint overrides: {set(overrides) - allowed}")
         if path.digest() != digest:
             raise ValueError("Checkpoint GGUF source SHA-256 mismatch")
+        nb_config = metadata.pop("nb_lora", None)
         model = cls(path, **(metadata | overrides))
+        if nb_config is not None:
+            from .nb_lora import restore_nb_lora
+            restore_nb_lora(model, nb_config)
         state = {name: handle.get_tensor(name) for name in handle.keys()}
     if any(w.dtype != torch.float32 for w in state.values()):
         raise ValueError("Checkpoint masters must be FP32")
@@ -188,7 +193,7 @@ def export(model, destination, *, validate=None):
 
 def _lora_tensors(model):
     for name, layer in model.selected.items():
-        yield name + ".lora_a", layer.lora.a.weight.detach().cpu().numpy()
+        yield name + ".lora_a", layer.lora.effective_a(cpu=True).detach().contiguous().numpy()
         yield name + ".lora_b", layer.lora.b.weight.detach().cpu().numpy()
 
 

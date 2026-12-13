@@ -78,6 +78,9 @@ class LoRA(nn.Module):
         self.scale = alpha / rank
         self.enabled = True
 
+    def effective_a(self, *, cpu=False):
+        return self.a.weight.cpu() if cpu else self.a.weight
+
     def forward(self, x):
         return self.b(self.a(self.dropout(x.float()))) * self.scale
 

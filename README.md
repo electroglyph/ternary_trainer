@@ -17,6 +17,49 @@ For the base package, run `python -m pip install bonsai-ptq-trainer`. Check the 
 
 Use separate environments for Unsloth and standalone TRL if you want the latest compatible releases of each.
 
+## Train Null-Basis LoRA (0.3.0)
+
+[NB-LoRA](https://arxiv.org/abs/2609.25618) constrains every adapter update to the low-energy input directions of a frozen model on a calibration corpus. This can reduce interference with reasoning. Check reasoning accuracy separately on held-out tasks. The spectral threshold measures activation energy, not the fraction of reasoning ability preserved.
+
+### Prepare the calibration data
+
+Generate reasoning traces with the **original** model and its thinking template. Record the actual token IDs, including the prompt and surrounding delimiters. Supply one unpadded sequence per JSONL line with a same-length binary mask. A 1 selects the input activation at that token, with no causal label shift. Mark reasoning tokens only. Each row must select at least one token. Keep validation examples separate. The CLI consumes traces you provide and does not generate them.
+
+Example of the file format with illustrative IDs
+
+```json
+{"input_ids":[10,11,12,13,14,15],"reasoning_mask":[0,0,1,1,1,0]}
+```
+
+The paper used 512 anchors and 99% protected energy. Measure coverage on your own data. The following command writes an initialized, untrained NB-LoRA checkpoint and reports how much held-out activation energy remains in each allowed subspace.
+
+```bash
+bonsai-ptq calibrate-nb-lora ~/LLM/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf anchors.jsonl run/initial \
+    --tensor blk.63.ffn_up.weight --tensor blk.63.ffn_down.weight \
+    --energy 0.99 --rank 16 --alpha 32 --validation heldout.jsonl
+```
+
+Load `BonsaiForCausalLM.from_pretrained("run/initial", device="cuda")` to train from that checkpoint. You can also calibrate directly in Python. For the Python path, insert this after constructing a fresh LoRA model in the example below and **before** creating the optimizer, Trainer or distributed wrapper. Set `lora_dropout=0.0` for the CLI defaults. Calibration replaces the adapter parameters.
+
+```python
+import json
+from bonsai_trainer import calibrate_nb_lora, nb_lora_residual_energy
+
+with open("anchors.jsonl", encoding="utf-8") as rows:
+    report = calibrate_nb_lora(model, (json.loads(s) for s in rows if s.strip()), energy=0.99)
+with open("heldout.jsonl", encoding="utf-8") as rows:
+    print(nb_lora_residual_energy(model, (json.loads(s) for s in rows if s.strip())))
+print(report["modules"])
+```
+
+### What changes during training
+
+- Each selected projection has its own fixed basis N. The trainer captures unrotated inputs with adapters disabled. It protects the leading directions of the uncentered second moment. If fewer than `rank` directions remain for any module, calibration fails before swapping adapters.
+- Only B and C train. The effective input factor is `A = C @ N.T`. Optional dropout acts on the rank features. A compact Householder QR representation stores the orthogonal complement when the protected subspace is smaller. Otherwise the checkpoint stores N explicitly.
+- Short samples use thin SVD. Larger samples accumulate FP32 Gram matrices on the CPU. Budget `4 * sum(input_width ** 2)` bytes of host memory plus eigensolver workspace and weights. One 17,408-wide down projection needs 1.13 GiB for its Gram matrix. Eight up/down pairs need 9.81 GiB. The resulting bases live on the model device during training. `--stream` only streams frozen model weights.
+- `model.nb_lora` records the threshold, number of examples and selected tokens, anchor digest and per-module dimensions. `nb_lora_residual_energy` measures the ratio of projected to total squared input norm using the frozen model. Lower means stronger coverage of that sample. Use the same tokenization and sequence boundaries when comparing runs.
+- Save and resume with the usual trainer checkpoint methods. They retain the fixed coordinates, C and B. Export folds C and N into an ordinary LoRA GGUF for Prism. Keep the training checkpoint for resuming. An exported adapter alone cannot reconstruct the constraint.
+
 ## Train a removable LoRA adapter
 
 For the local checkout, install with `python -m pip install -e ".[cuda]"`. Set a positive `lora_rank` and choose packed projections by their exact GGUF names. The base codes and scales stay frozen. This example trains only on the assistant's prose and end token.

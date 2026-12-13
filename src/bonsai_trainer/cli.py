@@ -12,6 +12,7 @@ import torch
 
 from .gguf import GGUF, PTQ1_0
 from .model import BonsaiForCausalLM
+from .nb_lora import calibrate_nb_lora, nb_lora_residual_energy
 from .persistence import verify
 from .runtime import Prism, compare_logits, sequence_nll
 from .training import diagnostics, source_scale_median
@@ -42,6 +43,25 @@ def _inspect(args):
             (args.tensor is None or t.name in args.tensor)
         ],
     }
+
+
+def _anchors(path):
+    with path.open(encoding="utf-8") as rows:
+        for line in rows:
+            if line.strip():
+                yield json.loads(line)
+
+
+def _calibrate(args):
+    model = BonsaiForCausalLM(args.source, trainable=args.tensor, lora_rank=args.rank,
+                             lora_alpha=args.alpha, lora_dropout=args.dropout,
+                             resident=not args.stream).to(args.device)
+    report = calibrate_nb_lora(model, _anchors(args.anchors), energy=args.energy)
+    result = {"source_sha256": model.source.digest(), "calibration": report}
+    if args.validation:
+        result["validation_residual_energy"] = nb_lora_residual_energy(model, _anchors(args.validation))
+    model.save_pretrained(args.destination)
+    return result
 
 
 def _diagnose(args):
@@ -202,6 +222,20 @@ def main():
     inspect.add_argument("source", type=Path)
     inspect.add_argument("--tensor", action="append")
     inspect.set_defaults(run=_inspect)
+
+    nb = commands.add_parser("calibrate-nb-lora", help="Create a fresh constrained adapter checkpoint")
+    nb.add_argument("source", type=Path)
+    nb.add_argument("anchors", type=Path, help="JSONL with input_ids and reasoning_mask")
+    nb.add_argument("destination", type=Path)
+    nb.add_argument("--validation", type=Path, help="Held-out JSONL for residual energy diagnostics")
+    nb.add_argument("--tensor", action="append", required=True)
+    nb.add_argument("--device", default="cuda")
+    nb.add_argument("--rank", type=int, default=16)
+    nb.add_argument("--alpha", type=float, default=32)
+    nb.add_argument("--dropout", type=float, default=0.)
+    nb.add_argument("--energy", type=float, default=0.99)
+    nb.add_argument("--stream", action="store_true", help="Stream frozen weights from CPU")
+    nb.set_defaults(run=_calibrate)
 
     pilot = commands.add_parser("pilot-params", help="Resolve the proposed absolute scale LR from the source")
     pilot.add_argument("source", type=Path)

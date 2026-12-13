@@ -137,6 +137,7 @@ class BonsaiForCausalLM(PreTrainedModel):
                 raise ValueError("LoRA requires positive finite alpha and dropout in [0, 1)")
         elif lora_alpha is not None or lora_dropout:
             raise ValueError("Set lora_rank to enable LoRA")
+        self.nb_lora = None
         self.lora_rank = lora_rank
         self.lora_alpha = lora_alpha
         self.lora_dropout = lora_dropout
