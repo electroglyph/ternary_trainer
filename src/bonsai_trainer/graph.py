@@ -70,7 +70,7 @@ class Block(nn.Module):
             for attr, (name, shape) in f32_names.items():
                 self.register_buffer(attr, plain(name, shape), persistent=False)
 
-    def full_attention(self, x, angles):
+    def full_attention(self, x, angles, batch):
         s = self.spec
         rotated = self.q.rotate(x)
         q, gate = self.q(rotated, rotated=True, original=x).reshape(-1, s.heads, 2 * s.head_dim).chunk(2, -1)
@@ -80,21 +80,27 @@ class Block(nn.Module):
         k = rope(rms(k, self.k_norm, s.eps), angles)
         repeat = s.heads // s.kv_heads
         k, v = k.repeat_interleave(repeat, dim=1), v.repeat_interleave(repeat, dim=1)
+
+        # Projections share the flat token axis. Attention must see separate sequences.
+        def heads_first(t):
+            return t.reshape(batch, -1, s.heads, s.head_dim).transpose(1, 2)
+
         result = F.scaled_dot_product_attention(
-            q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
-            v.transpose(0, 1).unsqueeze(0), is_causal=True,
-        )[0].transpose(0, 1)
+            heads_first(q), heads_first(k), heads_first(v), is_causal=True,
+        ).transpose(1, 2).reshape_as(q)
         return self.attn_output((result * gate.sigmoid()).flatten(1))
 
-    def linear_attention(self, x):
+    def linear_attention(self, x, batch):
         s = self.spec
         rotated = self.qkv.rotate(x)
         raw = self.qkv(rotated, rotated=True, original=x)
         z = self.z(rotated, rotated=True, original=x).reshape(len(x), s.value_heads, -1)
         beta = F.linear(x, self.beta).sigmoid()
         decay = (F.softplus(F.linear(x, self.alpha) + self.dt) * self.decay).exp()
-        windows = F.pad(raw, (0, 0, s.conv - 1, 0)).unfold(0, s.conv, 1)
-        conv = F.silu((windows * self.conv).sum(-1))
+        steps = len(x) // batch
+        raw = raw.reshape(batch, steps, -1)
+        windows = F.pad(raw, (0, 0, s.conv - 1, 0)).unfold(1, s.conv, 1)
+        conv = F.silu((windows * self.conv).sum(-1)).flatten(0, 1)
         q, k, v = conv.split((s.key_heads * s.key_dim, s.key_heads * s.key_dim, s.inner), -1)
         repeat = s.value_heads // s.key_heads
 
@@ -104,23 +110,30 @@ class Block(nn.Module):
 
         q, k = normalize(q), normalize(k)
         v = v.reshape_as(z)
-        state = x.new_zeros((s.value_heads, v.shape[-1], s.key_dim))
+
+        # Advance all rows together. Each (row, head) owns a separate recurrent state.
+        def time_major(t):
+            return t.reshape(batch, steps, *t.shape[1:]).transpose(0, 1).flatten(1, 2)
+
+        q, k, v, decay, beta = map(time_major, (q, k, v, decay, beta))
+        state = x.new_zeros((batch * s.value_heads, v.shape[-1], s.key_dim))
         results = []
-        for start in range(0, len(x), s.scan_chunk):
+        for start in range(0, steps, s.scan_chunk):
             sl = slice(start, start + s.scan_chunk)
             args = (q[sl], k[sl], v[sl], decay[sl], beta[sl], state)
-            if len(x) > s.scan_chunk and torch.is_grad_enabled() and q.requires_grad:
+            if steps > s.scan_chunk and torch.is_grad_enabled() and q.requires_grad:
                 values, state = checkpoint(delta_scan, *args, use_reentrant=False)
             else:
                 values, state = delta_scan(*args)
             results.append(values)
-        gated = rms(torch.cat(results), self.ssm_norm, s.eps) * F.silu(z)
+        values = torch.cat(results).reshape(steps, batch, s.value_heads, -1)
+        gated = rms(values.transpose(0, 1).reshape_as(z), self.ssm_norm, s.eps) * F.silu(z)
         folded = tiled_to_grouped(gated, s.key_heads) if s.gdn_grouped else gated.flatten(1)
         return self.ssm_out(folded)
 
-    def forward(self, x, angles):
+    def forward(self, x, angles, batch=1):
         h = rms(x, self.attn_norm, self.spec.eps)
-        x = x + (self.full_attention(h, angles) if self.full else self.linear_attention(h))
+        x = x + (self.full_attention(h, angles, batch) if self.full else self.linear_attention(h, batch))
         h = rms(x, self.post_attention_norm, self.spec.eps)
         rotated = self.ffn_up.rotate(h)
         return x + self.ffn_down(

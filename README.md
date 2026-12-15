@@ -17,6 +17,32 @@ For the base package, run `python -m pip install bonsai-ptq-trainer`. Check the 
 
 Use separate environments for Unsloth and standalone TRL if you want the latest compatible releases of each.
 
+## Parallel microbatches (0.4.0)
+
+Pass a tensor shaped `[batch, sequence]`. Each row has independent attention, convolution history and recurrent state. The trainer evaluates the backbone once per microbatch. Rows can use left or right padding. Supply a binary `attention_mask` and set prompt labels to `-100`. Group similar lengths together to reduce padding work. Sequence packing and position resets remain unsupported.
+
+For training on a large vocabulary, `loss_chunk_size=512` evaluates at most 512 supervised positions per vocabulary projection and recomputes those scores in backward. This trades compute for memory. It requires labels and returns `loss` with `logits=None`. Omit the argument for full logits, including during generation or evaluation that needs scores.
+
+To compare microbatch sizes at the same effective batch, first choose the examples for one optimizer update. Split them into microbatches that fit the GPU. For example, with a model and optimizer from the LoRA example below, let `batches` be a list of padded dictionaries for one update, already on the model device.
+
+```python
+import torch
+from bonsai_trainer import target_count
+
+def update(model, optimizer, batches):
+    count = sum(int(target_count(b["labels"], b["attention_mask"])) for b in batches)
+    if not count:
+        return
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    for batch in batches:
+        model(**batch, num_items_in_batch=count, loss_chunk_size=512).loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+    optimizer.step()
+```
+
+The shared denominator gives each supervised token equal weight, including in a short final microbatch. Batched kernels can round differently, especially with BF16. Dropout draws can also change with batch shape.
+
 ## Train Null-Basis LoRA (0.3.0)
 
 [NB-LoRA](https://arxiv.org/abs/2609.25618) constrains every adapter update to the low-energy input directions of a frozen model on a calibration corpus. This can reduce interference with reasoning. Check reasoning accuracy separately on held-out tasks. The spectral threshold measures activation energy, not the fraction of reasoning ability preserved.

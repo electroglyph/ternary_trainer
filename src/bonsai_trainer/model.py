@@ -264,28 +264,71 @@ class BonsaiForCausalLM(PreTrainedModel):
             self._backbone(input_ids, positions, captures=output, layers=layers)
         return output
 
-    def _backbone(self, ids, positions, *, captures=None, layers=()):
+    def _backbone(self, ids, positions, *, batch=1, captures=None, layers=()):
         x = self.embed_tokens(ids)
         angles = positions.float()[:, None] * self.rope_freq
         stop = max(layers) if layers else len(self.layers) - 1
         for i, layer in enumerate(self.layers):
             if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
-                x = checkpoint(layer, x, angles, use_reentrant=False)
+                x = checkpoint(layer, x, angles, batch, use_reentrant=False)
             else:
-                x = layer(x, angles)
+                x = layer(x, angles, batch)
             if captures is not None and i in layers:
                 captures[i] = x[-1].clone()
             if i == stop:
                 break
         return x
 
-    def _sequence(self, ids, positions):
-        x = self._backbone(ids, positions)
-        return self.lm_head(rms(x, self.final_norm, self.spec.eps))
+    def _batch_hidden(self, ids, mask, positions):
+        """Move valid tokens to the left so both causal paths can ignore trailing padding."""
+        batch, length = ids.shape
+        lengths = mask.sum(1)
+        steps = int(lengths.max())
+        if steps == 0:
+            return self.final_norm.new_zeros(batch, length, self.spec.hidden)
+        col = torch.arange(length, device=ids.device)
+        # Only left or right padding is supported. Empty rows have no active slots.
+        offset = torch.where(mask[:, 0], 0, length - lengths)
+        local = col - offset[:, None]
+        if not torch.equal(mask, (local >= 0) & (local < lengths[:, None])):
+            raise ValueError("Each example must use left or right padding")
+        if (((ids < 0) | (ids >= self.spec.vocab)) & mask).any():
+            raise ValueError("Token ID outside vocabulary")
+        if positions is not None:
+            if (((positions < 0) | (positions >= self.spec.context)) & mask).any():
+                raise ValueError("Position outside context")
+            if ((positions[:, 1:] <= positions[:, :-1]) & mask[:, 1:] & mask[:, :-1]).any():
+                raise ValueError("Position resets require packed-sequence support")
+
+        time = col[:steps]
+        slots = (offset[:, None] + time).clamp_max(length - 1)
+        padding = time >= lengths[:, None]
+        tokens = ids.gather(1, slots).masked_fill(padding, 0)
+        pos = (time.expand(batch, -1) if positions is None
+               else positions.gather(1, slots).masked_fill(padding, 0))
+        x = self._backbone(tokens.flatten(), pos.flatten(), batch=batch)
+        x = x.view(batch, steps, -1)
+        if steps == length and not padding.any():
+            return x
+        # Restore the caller's layout before applying the shifted label mask.
+        return x.gather(1, local.clamp(0, steps - 1).unsqueeze(-1).expand(-1, -1, x.size(-1)))
+
+    def _token_loss(self, hidden, targets):
+        scores = self.lm_head(rms(hidden, self.final_norm, self.spec.eps))
+        return F.cross_entropy(scores, targets, reduction="sum")
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None, labels=None,
                 use_cache=None, past_key_values=None, return_dict=None, inputs_embeds=None,
-                output_attentions=None, output_hidden_states=None, num_items_in_batch=None):
+                output_attentions=None, output_hidden_states=None, num_items_in_batch=None,
+                loss_chunk_size=None):
+        """Run a padded microbatch with independent causal histories.
+
+        Set loss_chunk_size to a positive token count for loss-only training.
+        This skips unsupervised head projections and returns no logits.
+        """
+        if loss_chunk_size is not None and (
+                type(loss_chunk_size) is not int or loss_chunk_size < 1 or labels is None):
+            raise ValueError("loss_chunk_size requires labels and a positive integer")
         if use_cache or past_key_values is not None or inputs_embeds is not None:
             raise ValueError("Use token IDs and full sequences with use_cache=False")
         if output_attentions or output_hidden_states:
@@ -308,27 +351,16 @@ class BonsaiForCausalLM(PreTrainedModel):
                 raise ValueError("attention_mask must be binary")
             mask = attention_mask.bool()
         with torch.autocast(input_ids.device.type, enabled=False):
-            rows = []
-            for b in range(batch):
-                active = mask[b].nonzero().flatten()
-                n = active.numel()
-                logits = self.final_norm.new_zeros((length, self.spec.vocab)) if n < length else None
-                if n:
-                    first, last = active[0].item(), active[-1].item()
-                    if last + 1 - first != n or (first != 0 and last != length - 1):
-                        raise ValueError("Each example must use left or right padding")
-                    pos = torch.arange(n, device=input_ids.device) if position_ids is None else position_ids[b, active]
-                    ids = input_ids[b, active]
-                    if (ids < 0).any() or (ids >= self.spec.vocab).any():
-                        raise ValueError("Token ID outside vocabulary")
-                    if (pos < 0).any() or (pos >= self.spec.context).any():
-                        raise ValueError("Position outside context")
-                    if position_ids is not None and (pos[1:] <= pos[:-1]).any():
-                        raise ValueError("Position resets require packed-sequence support")
-                    active_logits = self._sequence(ids, pos)
-                    logits = active_logits if logits is None else logits.index_copy(0, active, active_logits)
-                rows.append(logits)
-            logits = torch.stack(rows)
+            hidden = self._batch_hidden(input_ids, mask, position_ids)
+            logits = None
+            if loss_chunk_size is None:
+                if mask.all():
+                    scores = self.lm_head(rms(hidden.flatten(0, 1), self.final_norm, self.spec.eps))
+                    logits = scores.view(batch, length, -1)
+                else:
+                    logits = hidden.new_zeros(batch, length, self.spec.vocab)
+                    if mask.any():
+                        logits[mask] = self.lm_head(rms(hidden[mask], self.final_norm, self.spec.eps))
             loss = None
             if labels is not None:
                 targets = labels[:, 1:].masked_fill(~(mask[:, 1:] & mask[:, :-1]), -100)
@@ -337,18 +369,27 @@ class BonsaiForCausalLM(PreTrainedModel):
                     supervised = targets[valid]
                     if (supervised < 0).any() or (supervised >= self.spec.vocab).any():
                         raise ValueError("Label outside vocabulary (use -100 for ignored targets)")
-                    scores = logits[:, :-1][valid]
-                    if num_items_in_batch is None:
-                        loss = F.cross_entropy(scores, supervised)
+                    if logits is not None:
+                        loss = F.cross_entropy(logits[:, :-1][valid], supervised, reduction="sum")
                     else:
-                        # Trainer supplies the number of predicted tokens across
-                        # the entire accumulation window, possibly across ranks.
-                        count = torch.as_tensor(num_items_in_batch, device=scores.device)
+                        # Limit peak vocabulary storage during training. Recompute each
+                        # chunk's scores in backward instead of retaining every softmax.
+                        features = hidden[:, :-1][valid]
+                        loss = features.new_zeros(())
+                        for x, y in zip(features.split(loss_chunk_size), supervised.split(loss_chunk_size)):
+                            if torch.is_grad_enabled():
+                                loss = loss + checkpoint(self._token_loss, x, y, use_reentrant=False)
+                            else:
+                                loss = loss + self._token_loss(x, y)
+                    count = supervised.numel()
+                    if num_items_in_batch is not None:
+                        count = torch.as_tensor(num_items_in_batch, device=hidden.device)
                         if count.numel() != 1 or not torch.isfinite(count) or count <= 0:
                             raise ValueError("Expected a positive token count for nonempty labels")
-                        loss = F.cross_entropy(scores, supervised, reduction="sum") / count.reshape(())
+                        count = count.reshape(())
+                    loss = loss / count
                 else:
-                    loss = logits.sum() * 0
+                    loss = (hidden if logits is None else logits).sum() * 0
                     if not loss.requires_grad:
                         for p in self.parameters():
                             if p.requires_grad:
