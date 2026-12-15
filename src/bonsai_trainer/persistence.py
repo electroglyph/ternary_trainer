@@ -36,13 +36,9 @@ def _atomically_write(path, write):
 def checkpoint_metadata(model):
     return {
         "version": _VERSION,
-        **({"nb_lora": model.nb_lora} if model.nb_lora is not None else {}),
         "source": str(model.source.path),
         "sha256": model.source.digest(),
         "trainable": list(model.trainable_names),
-        "lora_rank": model.lora_rank,
-        "lora_alpha": model.lora_alpha,
-        "lora_dropout": model.lora_dropout,
         "train_codes": model.train_codes,
         "train_scales": model.train_scales,
         "precision": model.precision,
@@ -86,20 +82,21 @@ def load_checkpoint(cls, directory, *, source=None, device=None, **overrides):
         metadata = json.loads(handle.metadata()["bonsai"])
         version = metadata.pop("version")
         original = metadata.pop("source")
-        path = GGUF(source if source is not None else original)
         digest = metadata.pop("sha256")
         if version != _VERSION:
             raise ValueError(f"Unsupported graph state version {version}")
         allowed = {"precision", "resident", "scan_chunk", "tile_rows"}
         if set(overrides) - allowed:
             raise TypeError(f"Unsupported checkpoint overrides: {set(overrides) - allowed}")
+        # Earlier releases also wrote these fields for direct-training checkpoints.
+        if metadata.pop("lora_rank", 0) or "nb_lora" in metadata:
+            raise ValueError("Expected a direct PTQ1_0 training checkpoint")
+        metadata.pop("lora_alpha", None)
+        metadata.pop("lora_dropout", None)
+        path = GGUF(source if source is not None else original)
         if path.digest() != digest:
             raise ValueError("Checkpoint GGUF source SHA-256 mismatch")
-        nb_config = metadata.pop("nb_lora", None)
         model = cls(path, **(metadata | overrides))
-        if nb_config is not None:
-            from .nb_lora import restore_nb_lora
-            restore_nb_lora(model, nb_config)
         state = {name: handle.get_tensor(name) for name in handle.keys()}
     _validate_state(model, state)
     model.load_state_dict(state, strict=True)
@@ -123,8 +120,6 @@ def _check_immutable(source, candidate, spans):
 @torch.no_grad()
 def verify(model, path):
     """Check the complete file against a quiescent checkpoint or model."""
-    if model.lora_rank:
-        return verify_lora(model, path)
     source = model.source
     candidate = GGUF(path)
     try:
@@ -171,8 +166,6 @@ def _patch_blocks(original, old_codes, codes, scales):
 @torch.no_grad()
 def export(model, destination, *, validate=None):
     """Call between optimizer steps while no thread is mutating the masters."""
-    if model.lora_rank:
-        raise ValueError("Use export_lora_gguf for a separate LoRA adapter")
     destination = Path(destination)
     if (destination.resolve() == model.source.path
             or (destination.exists() and destination.samefile(model.source.path))):
@@ -193,67 +186,6 @@ def export(model, destination, *, validate=None):
                     packed = _patch_blocks(original[start:end], old_codes, codes, d)
                     stream.write(packed.tobytes())
         report = verify(model, temp)
-        if validate is not None:
-            report["runtime"] = validate(temp)
-        return report
-
-    return _atomically_write(destination, write)
-
-
-def _lora_tensors(model):
-    for name, layer in model.selected.items():
-        with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            a = layer.lora.effective_a(cpu=True).contiguous().numpy()
-        yield name + ".lora_a", a
-        yield name + ".lora_b", layer.lora.b.weight.detach().cpu().numpy()
-
-
-def verify_lora(model, path):
-    """Verify an FP32 Prism sidecar against its source and checkpoint."""
-    adapter = GGUF(path)
-    expected = {
-        "general.architecture": model.source.meta["general.architecture"],
-        "general.type": "adapter", "adapter.type": "lora",
-        "adapter.lora.alpha": float(np.float32(model.lora_alpha)),
-        "bonsai.source.sha256": model.source.digest(),
-    }
-    if any(adapter.meta.get(k) != v for k, v in expected.items()):
-        raise ValueError("LoRA adapter metadata mismatch")
-    if len(adapter.tensors) != 2 * len(model.selected):
-        raise ValueError("Unexpected LoRA tensor count")
-    for name, value in _lora_tensors(model):
-        if (name not in adapter.tensors or not np.isfinite(value).all()
-                or not np.array_equal(adapter.f32(adapter.tensors[name]), value)):
-            raise ValueError(f"Invalid LoRA tensor {name}")
-    return {"source_sha256": model.source.digest(), "gguf_sha256": adapter.digest(),
-            "rank": model.lora_rank, "tensors": len(adapter.tensors), "bytes": len(adapter.data)}
-
-
-def export_lora(model, destination, *, validate=None):
-    """Write a standalone Prism adapter without requantizing the base."""
-    if not model.lora_rank:
-        raise ValueError("No LoRA adapter is attached")
-    destination = Path(destination)
-    if destination.resolve() == model.source.path or (
-            destination.exists() and destination.samefile(model.source.path)):
-        raise ValueError("Choose a destination separate from the mapped source GGUF")
-    from gguf import GGUFWriter
-
-    def write(temp):
-        writer = GGUFWriter(temp, model.source.meta["general.architecture"])
-        try:
-            writer.add_type("adapter")
-            writer.add_string("adapter.type", "lora")
-            writer.add_float32("adapter.lora.alpha", model.lora_alpha)
-            writer.add_string("bonsai.source.sha256", model.source.digest())
-            for name, value in _lora_tensors(model):
-                writer.add_tensor(name, value)
-            writer.write_header_to_file()
-            writer.write_kv_data_to_file()
-            writer.write_tensors_to_file()
-        finally:
-            writer.close()
-        report = verify_lora(model, temp)
         if validate is not None:
             report["runtime"] = validate(temp)
         return report

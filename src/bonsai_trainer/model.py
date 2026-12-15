@@ -1,7 +1,5 @@
 """Hugging Face model and exact GGUF name-to-operator manifest."""
 
-import math
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,7 +13,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from . import tokenizer as tokenizer_module
 from .gguf import F32, PTQ1_0, Q4_0, GGUF
 from .graph import Block, rms
-from .weights import LoRA, PackedWeight
+from .weights import PackedWeight
 
 _PRECISIONS = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 
@@ -100,8 +98,7 @@ class BonsaiForCausalLM(PreTrainedModel):
     supports_gradient_checkpointing = True
     accepts_loss_kwargs = True
 
-    def __init__(self, source, *, trainable=(), train_codes=None, train_scales=None,
-                 lora_rank=0, lora_alpha=None, lora_dropout=0.0,
+    def __init__(self, source, *, trainable=(), train_codes=True, train_scales=True,
                  precision="bfloat16", tile_rows=8192, resident=True, scan_chunk=32):
         if precision not in _PRECISIONS or type(tile_rows) is not int or tile_rows < 1:
             raise ValueError("Invalid compute precision or tile size")
@@ -124,32 +121,13 @@ class BonsaiForCausalLM(PreTrainedModel):
         if isinstance(trainable, str):
             trainable = (trainable,)
         self.trainable_names = tuple(sorted(set(trainable)))
-        if type(lora_rank) is not int or lora_rank < 0:
-            raise ValueError("lora_rank must be a nonnegative integer")
-        if lora_rank:
-            if not self.trainable_names or "token_embd.weight" in self.trainable_names:
-                raise ValueError("Select one or more non-embedding PTQ1_0 projections for LoRA")
-            if train_codes or train_scales:
-                raise ValueError("LoRA requires frozen codes and scales")
-            if lora_alpha is None:
-                lora_alpha = lora_rank
-            if not math.isfinite(lora_alpha) or lora_alpha <= 0 or not 0 <= lora_dropout < 1:
-                raise ValueError("LoRA requires positive finite alpha and dropout in [0, 1)")
-        elif lora_alpha is not None or lora_dropout:
-            raise ValueError("Set lora_rank to enable LoRA")
-        self.nb_lora = None
-        self.lora_rank = lora_rank
-        self.lora_alpha = lora_alpha
-        self.lora_dropout = lora_dropout
-        train_codes = not lora_rank if train_codes is None else train_codes
-        train_scales = not lora_rank if train_scales is None else train_scales
         self.train_codes = train_codes
         self.train_scales = train_scales
         self.precision = precision
         self.tile_rows = tile_rows
         self.resident = resident
         self.gradient_checkpointing = False
-        if self.trainable_names and not (train_codes or train_scales or lora_rank):
+        if self.trainable_names and not (train_codes or train_scales):
             raise ValueError("Select at least one kind of master to train")
 
         prefix = "prism.hadamard."
@@ -185,8 +163,6 @@ class BonsaiForCausalLM(PreTrainedModel):
                 resident=resident, embedding=name == inverse[0],
             )
             if chosen:
-                if lora_rank:
-                    layer.lora = LoRA(layer.width, layer.rows, lora_rank, lora_alpha, lora_dropout)
                 selected[name] = layer
             return layer
 
@@ -405,24 +381,6 @@ class BonsaiForCausalLM(PreTrainedModel):
     def from_pretrained(cls, pretrained_model_name_or_path, *, source=None, device=None, **kwargs):
         from .persistence import load_checkpoint
         return load_checkpoint(cls, Path(pretrained_model_name_or_path), source=source, device=device, **kwargs)
-
-    @contextmanager
-    def disable_adapter(self):
-        """Temporarily bypass LoRA for reference inference."""
-        if not self.lora_rank:
-            raise ValueError("No LoRA adapter is attached")
-        previous = [(m.lora, m.lora.enabled) for m in self.selected.values()]
-        try:
-            for adapter, _ in previous:
-                adapter.enabled = False
-            yield
-        finally:
-            for adapter, enabled in previous:
-                adapter.enabled = enabled
-
-    def export_lora_gguf(self, path, *, validate=None):
-        from .persistence import export_lora
-        return export_lora(self, path, validate=validate)
 
     def export_ptq1_gguf(self, path, *, validate=None):
         from .persistence import export

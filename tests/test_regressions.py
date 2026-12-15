@@ -7,43 +7,30 @@ import numpy as np
 import pytest
 import torch
 
-from bonsai_trainer import BonsaiForCausalLM, CausalLabelCollator, calibrate_nb_lora, projected_adamw
+from bonsai_trainer import BonsaiForCausalLM, CausalLabelCollator
 from bonsai_trainer import cli
 from bonsai_trainer.codec import pack, unpack
 from bonsai_trainer.runtime import Prism, compare_logits
 
 
-def _adapter(path):
-    return BonsaiForCausalLM(path, trainable="blk.1.ffn_up.weight", lora_rank=4, precision="float32")
-
-
-def test_inference_mode_calibration_and_stale_optimizer(miniature):
-    model = _adapter(miniature)
-    old = projected_adamw(model)
-    with torch.inference_mode():
-        calibrate_nb_lora(model, [{"input_ids": [1, 2, 3], "reasoning_mask": [0, 1, 1]}])
-    opt = projected_adamw(model)
-    ids = torch.tensor([[1, 2, 3, 4]])
-    model(ids, labels=ids).loss.backward()
-    with pytest.raises(RuntimeError, match="Rebuild"):
-        old.step()
-    opt.step()
-    assert model.layers[1].ffn_up.lora.b.weight.count_nonzero()
+def _direct_model(path):
+    return BonsaiForCausalLM(path, trainable="blk.1.ffn_up.weight", precision="float32")
 
 
 def test_trainer_accumulation_matches_token_mean(miniature, tmp_path):
     pytest.importorskip("accelerate")
     from transformers import Trainer, TrainingArguments, default_data_collator
 
-    model = _adapter(miniature)
+    model = _direct_model(miniature)
     rows = [
         dict(input_ids=[1, 2, 3, 4, 5], attention_mask=[1]*5, labels=[1, 2, 3, 4, 5]),
         dict(input_ids=[0, 0, 3, 4, 5], attention_mask=[0, 0, 1, 1, 1], labels=[0, 0, 3, -100, 5]),
     ]
     collator = CausalLabelCollator(default_data_collator)
     assert collator(rows)["labels"].tolist() == [[-100, 2, 3, 4, 5], [-100]*4 + [5]]
-    b = model.layers[1].ffn_up.lora.b.weight
-    reference = torch.autograd.grad(model(**default_data_collator(rows)).loss, b)[0]
+    scales = model.layers[1].ffn_up.scales
+    initial = scales.detach().clone()
+    reference = torch.autograd.grad(model(**default_data_collator(rows)).loss, scales)[0]
     opt = torch.optim.SGD(model.parameters(), lr=1.)
     trainer = Trainer(
         model=model, train_dataset=rows, data_collator=collator, optimizers=(opt, None),
@@ -52,11 +39,11 @@ def test_trainer_accumulation_matches_token_mean(miniature, tmp_path):
                                max_grad_norm=0, save_strategy="no"),
     )
     trainer.train()
-    torch.testing.assert_close(b, -reference, rtol=1e-5, atol=1e-7)
+    torch.testing.assert_close(scales, initial - reference, rtol=1e-5, atol=1e-7)
 
 
 def test_invalid_loss_inputs(miniature):
-    model = _adapter(miniature)
+    model = _direct_model(miniature)
     ids = torch.tensor([[1, 2, 3]])
     with pytest.raises(ValueError, match="vocabulary"):
         model(ids, labels=torch.tensor([[1, 2, model.spec.vocab]]))
@@ -69,7 +56,7 @@ def test_invalid_loss_inputs(miniature):
 
 @pytest.mark.parametrize("kind", ["wrong_shape", "nonfinite"])
 def test_bad_save_preserves_checkpoint(miniature, tmp_path, kind):
-    m = _adapter(miniature)
+    m = _direct_model(miniature)
     m.save_pretrained(tmp_path)
     original = (tmp_path / "model.safetensors").read_bytes()
     state = m.state_dict()
@@ -102,12 +89,12 @@ def test_native_probe_long_input_and_scores(monkeypatch):
     ids = [248046] * 262144
 
     def run(cmd, *, stdin):
-        assert cmd[-3:] == ["--lora", "sidecar", "nll"]
+        assert len(cmd) == 5 and cmd[-1] == "nll"
         assert list(map(int, stdin.split())) == ids
         np.ones(len(ids) - 1, dtype="<f8").tofile(cmd[3])
 
     monkeypatch.setattr(probe, "_run", run)
-    assert probe.token_nll("base", ids, adapter="sidecar").sum() == len(ids) - 1
+    assert probe.token_nll("base", ids).sum() == len(ids) - 1
 
 
 def test_masked_prism_evaluation(miniature, tmp_path, monkeypatch):
@@ -116,7 +103,7 @@ def test_masked_prism_evaluation(miniature, tmp_path, monkeypatch):
     class Probe:
         commit = "fixture"
 
-        def token_nll(self, path, ids, *, adapter):
+        def token_nll(self, path, ids):
             return np.array([10., 5., 1.])
 
     monkeypatch.setattr(cli, "_prism", lambda *_: Probe())
@@ -133,3 +120,24 @@ def test_masked_prism_evaluation(miniature, tmp_path, monkeypatch):
         path.write_text(json.dumps(dict(example, labels=labels)))
         with pytest.raises(ValueError):
             cli._evaluate(args)
+
+
+def test_legacy_direct_checkpoint_and_unsupported_state(miniature, tmp_path):
+    from safetensors.torch import save_file
+    from bonsai_trainer.persistence import checkpoint_metadata
+
+    model = _direct_model(miniature)
+    metadata = checkpoint_metadata(model)
+    assert not {"lora_rank", "lora_alpha", "lora_dropout", "nb_lora"} & metadata.keys()
+
+    def save(**fields):
+        save_file(model.state_dict(), tmp_path / "model.safetensors",
+                  metadata={"bonsai": json.dumps(metadata | fields)})
+
+    save(lora_rank=0, lora_alpha=None, lora_dropout=0.0)
+    restored = BonsaiForCausalLM.from_pretrained(tmp_path)
+    torch.testing.assert_close(restored.state_dict(), model.state_dict())
+    for legacy in ({"lora_rank": 4}, {"nb_lora": {}}):
+        save(**legacy)
+        with pytest.raises(ValueError, match="direct PTQ1_0"):
+            BonsaiForCausalLM.from_pretrained(tmp_path)

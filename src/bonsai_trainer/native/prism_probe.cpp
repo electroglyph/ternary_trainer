@@ -17,8 +17,8 @@ struct Session {
 
 int main(int argc, char ** argv) {
     try {
-        if (argc < 5) {
-            throw std::runtime_error("usage: prism_probe model gpu_layers output [--lora path] logits|nll < tokens OR model 0 tokenize text");
+        if (argc != 5) {
+            throw std::runtime_error("usage: prism_probe model gpu_layers output logits|nll < tokens OR model 0 tokenize text");
         }
         const Session session;
         auto params = llama_model_default_params();
@@ -39,11 +39,8 @@ int main(int argc, char ** argv) {
             std::cout << '\n';
             return 0;
         }
-        const bool use_lora = std::string(argv[4]) == "--lora";
-        const int first = use_lora ? 6 : 4;
-        if (argc != first + 1) { throw std::runtime_error("missing output mode"); }
-        const bool nll = std::string(argv[first]) == "nll";
-        if (!nll && std::string(argv[first]) != "logits") { throw std::runtime_error("invalid output mode"); }
+        const bool nll = std::string(argv[4]) == "nll";
+        if (!nll && std::string(argv[4]) != "logits") { throw std::runtime_error("invalid output mode"); }
         std::vector<llama_token> ids;
         for (llama_token id; std::cin >> id;) {
             if (id < 0 || id >= n_vocab) { throw std::runtime_error("token outside vocabulary"); }
@@ -52,12 +49,6 @@ int main(int argc, char ** argv) {
         if (!std::cin.eof() || ids.empty()) { throw std::runtime_error("invalid token IDs"); }
         const int n = static_cast<int>(ids.size());
         const int chunk = std::min(n, 256);
-        // The model owns the loaded adapter.
-        llama_adapter_lora * adapter = nullptr;
-        if (use_lora) {
-            adapter = llama_adapter_lora_init(model.get(), argv[5]);
-            if (!adapter) { throw std::runtime_error("LoRA load failed"); }
-        }
         auto context_params = llama_context_default_params();
         context_params.n_ctx = std::max(256, n);
         context_params.n_batch = chunk;
@@ -67,10 +58,6 @@ int main(int argc, char ** argv) {
         std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
             llama_init_from_model(model.get(), context_params), llama_free);
         if (!ctx) { throw std::runtime_error("context creation failed"); }
-        float scale = 1.0f;
-        if (adapter && llama_set_adapters_lora(ctx.get(), &adapter, 1, &scale) != 0) {
-            throw std::runtime_error("LoRA activation failed");
-        }
         llama_batch batch = llama_batch_init(n, 0, 1);
         std::ofstream result(argv[3], std::ios::binary);
         if (!result) { llama_batch_free(batch); throw std::runtime_error("cannot open logits output"); }

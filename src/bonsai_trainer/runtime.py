@@ -41,30 +41,29 @@ class Prism:
         output = self._run([str(self.executable), str(path), "0", "tokenize", text]).stdout
         return [int(x) for x in output.split()]
 
-    def _predict(self, path, token_ids, adapter, mode):
+    def _predict(self, path, token_ids, mode):
         if not 0 < len(token_ids) <= 262144:
             raise ValueError("Expected a nonempty sequence of token IDs")
         with TemporaryDirectory() as directory:
             out = Path(directory) / "predictions"
-            self._run([str(self.executable), str(path), str(self.gpu_layers), str(out),
-                       *(["--lora", str(adapter)] if adapter else []), mode],
+            self._run([str(self.executable), str(path), str(self.gpu_layers), str(out), mode],
                       stdin=" ".join(map(str, token_ids)))
             values = np.fromfile(out, dtype="<f4" if mode == "logits" else "<f8")
             if not np.isfinite(values).all():
                 raise ValueError("Nonfinite deployment predictions")
             return values
 
-    def logits(self, path, token_ids, vocab, *, adapter=None):
-        values = self._predict(path, token_ids, adapter, "logits")
+    def logits(self, path, token_ids, vocab):
+        values = self._predict(path, token_ids, "logits")
         return torch.from_numpy(values.reshape(len(token_ids), vocab))
 
-    def token_nll(self, path, token_ids, *, adapter=None):
+    def token_nll(self, path, token_ids):
         """Score adjacent tokens without materializing sequence-by-vocabulary logits."""
         if len(token_ids) < 2:
             raise ValueError("Expected at least two evaluation tokens")
-        return self._predict(path, token_ids, adapter, "nll").reshape(len(token_ids) - 1)
+        return self._predict(path, token_ids, "nll").reshape(len(token_ids) - 1)
 
-    def draft(self, path, prompt, *, generated=8, adapter=None):
+    def draft(self, path, prompt, *, generated=8):
         """One local, non-streaming MTP request with server-reported counters."""
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -75,8 +74,6 @@ class Prism:
             "-c", "256", "-np", "1", "--check-tensors",
             "--host", "127.0.0.1", "--port", str(port), "--spec-type", "draft-mtp",
         ]
-        if adapter:
-            command.extend(["--lora", str(adapter)])
         with TemporaryFile(mode="w+t") as log:
             with subprocess.Popen(command, stdout=log, stderr=log) as process:
                 try:

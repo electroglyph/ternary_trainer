@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from bonsai_trainer import BonsaiForCausalLM, calibrate_nb_lora
+from bonsai_trainer import BonsaiForCausalLM
 
 
 def _batch():
@@ -20,17 +20,12 @@ def _batch():
 
 @pytest.mark.parametrize("chunk", [None, 2])
 @pytest.mark.parametrize("checkpoint", [False, True])
-def test_parallel_nb_lora(miniature, chunk, checkpoint):
+def test_parallel_direct_weights(miniature, chunk, checkpoint):
     torch.manual_seed(18)
     names = ["blk.0.attn_qkv.weight", "blk.0.ssm_out.weight", "blk.1.attn_q.weight",
              "blk.1.ffn_down.weight", "output.weight"]
-    model = BonsaiForCausalLM(miniature, trainable=names, lora_rank=3,
+    model = BonsaiForCausalLM(miniature, trainable=names,
                              precision="float32", scan_chunk=2)
-    calibrate_nb_lora(model, [dict(input_ids=[1, 2, 3], reasoning_mask=[0, 1, 1])])
-    # Exercise both low-rank factors, including derivatives through the recurrent scan.
-    with torch.no_grad():
-        for layer in model.selected.values():
-            layer.lora.b.weight.normal_(std=0.01)
     model.train()
     model.gradient_checkpointing = checkpoint
     ids, mask, positions, labels = _batch()
@@ -76,7 +71,7 @@ def test_causal_row_isolation_and_padding(miniature):
 
 
 def test_empty_chunked_and_invalid_batches(miniature):
-    model = BonsaiForCausalLM(miniature, trainable="output.weight", lora_rank=2)
+    model = BonsaiForCausalLM(miniature, trainable="output.weight")
     ids = torch.tensor([[1, 2, 3], [3, 4, 5]])
     for mask in (torch.zeros_like(ids), torch.ones_like(ids)):
         out = model(ids, attention_mask=mask, labels=torch.full_like(ids, -100),
@@ -95,12 +90,12 @@ def test_empty_chunked_and_invalid_batches(miniature):
 
 
 def test_chunked_head_only_matches_full_scores(miniature):
-    model = BonsaiForCausalLM(miniature, trainable="output.weight", lora_rank=4,
+    model = BonsaiForCausalLM(miniature, trainable="output.weight",
                              precision="float32")
     ids = torch.tensor([[2, 5, 1, 8], [6, 5, 7, 2]])
     labels = ids.clone()
     labels[:, :2] = -100
-    weight = model.lm_head.lora.b.weight
+    weight = model.lm_head.shadows
     full = model(ids, labels=labels)
     expected, = torch.autograd.grad(full.loss, weight)
     calls = []
