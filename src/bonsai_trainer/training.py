@@ -21,6 +21,8 @@ def source_scale_median(source, name):
 
 
 def parameter_groups(model, *, shadow_lr=0.003, scale_relative_lr=0.001):
+    if getattr(model, "deletion", False):
+        raise ValueError("Use AdamW on the gate logits without master projection")
     if any(not math.isfinite(lr) or lr < 0 for lr in (shadow_lr, scale_relative_lr)):
         raise ValueError("Learning rates must be finite and nonnegative")
     groups = []
@@ -37,6 +39,8 @@ def parameter_groups(model, *, shadow_lr=0.003, scale_relative_lr=0.001):
 
 def install_projection(optimizer, model, *, clamp_shadows=True):
     """Install on the underlying optimizer before a caller wraps it in AMP."""
+    if getattr(model, "deletion", False):
+        raise ValueError("Deletion logits must not be projected")
     if getattr(optimizer, "fused", False) or any(group.get("fused") for group in optimizer.param_groups):
         raise ValueError("Use a non-fused optimizer so AMP skips suppress post-step projection")
     owned = {id(p) for group in optimizer.param_groups for p in group["params"]}
@@ -153,6 +157,8 @@ def diagnostics(model, previous=None):
     """Measure exact counts and sampled displacement quantiles on the stored basis."""
     from .codec import hard_tile, unpack
 
+    if getattr(model, "deletion", False):
+        raise ValueError("Use the GGUF export report for deletion counts")
     if previous is not None and (previous.source.digest() != model.source.digest()
                                  or previous.trainable_names != model.trainable_names):
         raise ValueError("Diagnostics require the same source and trainable names")

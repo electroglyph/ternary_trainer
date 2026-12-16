@@ -17,6 +17,38 @@ For the base package, run `python -m pip install bonsai-ptq-trainer`. Check the 
 
 Use separate environments for Unsloth and standalone TRL if you want the latest compatible releases of each.
 
+## Deletion tuning (0.5.0)
+
+Install this checkout with `python -m pip install ".[cuda]"`. [Lu et al.](https://arxiv.org/abs/2611.10866) train a sigmoid mask and keep only coefficients whose logits are positive at inference. Here the mask acts on stored ternary gate coefficients in the rotated basis. Calibration ranks only nonzero weights using the norm of each rotated input channel.
+
+```python
+import torch
+from bonsai_trainer import BonsaiForCausalLM
+from bonsai_trainer.deletion import calibrate, retention_backward
+
+model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(
+    "base.gguf", device="cuda", trainable=["blk.46.ffn_gate.weight"],
+    deletion=True, train_codes=False, train_scales=False,
+)
+# Each prompt is one unpadded 1-D CUDA tensor of token IDs.
+calibrate(model, prompts, eta=1 / 2048)
+model.train()
+optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=0)
+for step, batch in enumerate(batches):
+    for gate in model.selected.values():
+        gate.alpha = 100 + 900 * step / max(1, len(batches) - 1)
+    optimizer.zero_grad(set_to_none=True)
+    model(**batch, loss_chunk_size=512).loss.backward()
+    retention_backward(model, 1e-5)
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+    optimizer.step()
+
+model.eval()
+report = model.export_ptq1_gguf("masked.gguf")
+```
+
+Run calibration once on the fresh model. Call `retention_backward` once per update after accumulating task gradients. Evaluation and export apply a hard mask. The export verifier checks that each selected coefficient retains its original value or becomes zero, all scale bits match, and bytes outside the selected tensors remain unchanged.
+
 ## Parallel microbatches (0.4.0)
 
 Pass a tensor shaped `[batch, sequence]`. Each row has independent attention, convolution history and recurrent state. The trainer evaluates the backbone once per microbatch. Rows can use left or right padding. Supply a binary `attention_mask` and set prompt labels to `-100`. Group similar lengths together to reduce padding work. Sequence packing and position resets remain unsupported.

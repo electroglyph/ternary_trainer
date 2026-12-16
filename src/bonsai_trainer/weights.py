@@ -110,19 +110,20 @@ class PackedWeight(nn.Module):
             return self.packed[start:end]
         return torch.from_numpy(self.source.blocks(self.tensor)[start:end].copy()).to(device)
 
-    def tile(self, start, end, device, shadows, scales):
+    def tile(self, start, end, device, shadows, scales, *, dtype=None):
+        dtype = dtype or self.compute_dtype
         if shadows is not None:
-            return hard_weight(shadows[start:end], scales[start:end], self.compute_dtype)
+            return hard_weight(shadows[start:end], scales[start:end], dtype)
         if device.type == "cuda":
             try:
                 from .kernels import dequant
             except ImportError:
                 pass
             else:
-                return dequant(self._packed_slice(start, end, device), self.compute_dtype)
+                return dequant(self._packed_slice(start, end, device), dtype)
         trits, delta = unpack(self.source.blocks(self.tensor)[start:end])
         stored = (trits * delta.astype(np.float32)[..., None]).reshape(end - start, self.width)
-        return torch.from_numpy(stored).to(device=device, dtype=self.compute_dtype)
+        return torch.from_numpy(stored).to(device=device, dtype=dtype)
 
     def forward(self, x, *, rotated=False):
         if self.embedding:

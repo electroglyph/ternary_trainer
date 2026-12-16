@@ -12,6 +12,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from . import tokenizer as tokenizer_module
 from .gguf import F32, PTQ1_0, Q4_0, GGUF
+from .deletion import DeletionGate
 from .graph import Block, rms
 from .weights import PackedWeight
 
@@ -98,7 +99,7 @@ class BonsaiForCausalLM(PreTrainedModel):
     supports_gradient_checkpointing = True
     accepts_loss_kwargs = True
 
-    def __init__(self, source, *, trainable=(), train_codes=True, train_scales=True,
+    def __init__(self, source, *, trainable=(), train_codes=True, train_scales=True, deletion=False,
                  precision="bfloat16", tile_rows=8192, resident=True, scan_chunk=32):
         if precision not in _PRECISIONS or type(tile_rows) is not int or tile_rows < 1:
             raise ValueError("Invalid compute precision or tile size")
@@ -121,13 +122,17 @@ class BonsaiForCausalLM(PreTrainedModel):
         if isinstance(trainable, str):
             trainable = (trainable,)
         self.trainable_names = tuple(sorted(set(trainable)))
+        self.deletion = deletion
+        if deletion and (not self.trainable_names or train_codes or train_scales
+                         or any(not n.endswith(".ffn_gate.weight") for n in self.trainable_names)):
+            raise ValueError("Deletion requires FFN gates with train_codes=False and train_scales=False")
         self.train_codes = train_codes
         self.train_scales = train_scales
         self.precision = precision
         self.tile_rows = tile_rows
         self.resident = resident
         self.gradient_checkpointing = False
-        if self.trainable_names and not (train_codes or train_scales):
+        if self.trainable_names and not (train_codes or train_scales or deletion):
             raise ValueError("Select at least one kind of master to train")
 
         prefix = "prism.hadamard."
@@ -157,7 +162,8 @@ class BonsaiForCausalLM(PreTrainedModel):
         def packed(name, shape):
             t = descriptor(name, shape, PTQ1_0)
             chosen = name in self.trainable_names
-            layer = PackedWeight(
+            projection = DeletionGate if chosen and deletion else PackedWeight
+            layer = projection(
                 source, t, signs[t.dims[0]], s.block_size, train_codes=chosen and train_codes,
                 train_scales=chosen and train_scales, compute_dtype=_PRECISIONS[precision], tile_rows=tile_rows,
                 resident=resident, embedding=name == inverse[0],

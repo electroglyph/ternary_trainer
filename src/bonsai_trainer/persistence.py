@@ -39,6 +39,8 @@ def checkpoint_metadata(model):
         "source": str(model.source.path),
         "sha256": model.source.digest(),
         "trainable": list(model.trainable_names),
+        **({"deletion": True, "mask_alpha": {k: g.alpha for k, g in model.selected.items()}}
+           if model.deletion else {}),
         "train_codes": model.train_codes,
         "train_scales": model.train_scales,
         "precision": model.precision,
@@ -96,7 +98,13 @@ def load_checkpoint(cls, directory, *, source=None, device=None, **overrides):
         path = GGUF(source if source is not None else original)
         if path.digest() != digest:
             raise ValueError("Checkpoint GGUF source SHA-256 mismatch")
+        sharpness = metadata.pop("mask_alpha", {})
         model = cls(path, **(metadata | overrides))
+        if model.deletion:
+            for name, gate in model.selected.items():
+                gate.alpha = float(sharpness[name])
+                if not 0 < gate.alpha < float("inf"):
+                    raise ValueError("Invalid mask sharpness")
         state = {name: handle.get_tensor(name) for name in handle.keys()}
     _validate_state(model, state)
     model.load_state_dict(state, strict=True)
@@ -117,6 +125,15 @@ def _check_immutable(source, candidate, spans):
         start = hi
 
 
+def _export_tile(m, start, end, old_codes, old_scales):
+    if m.shadows is not None:
+        return hard_tile(m.shadows[start:end], m.scales[start:end])
+    logits = m.logits[start:end].detach().cpu().numpy()
+    if not np.isfinite(logits).all():
+        raise ValueError(f"Nonfinite deletion logits in {m.tensor.name}")
+    return old_codes * (logits.reshape(old_codes.shape) > 0), old_scales
+
+
 @torch.no_grad()
 def verify(model, path):
     """Check the complete file against a quiescent checkpoint or model."""
@@ -133,12 +150,15 @@ def verify(model, path):
             new_blocks = candidate.blocks(m.tensor)
             for start, end in m.tiles():
                 actual_codes, actual_scales = unpack(new_blocks[start:end])
-                expected_codes, expected_scales = hard_tile(m.shadows[start:end], m.scales[start:end])
+                old_codes, old_scales = unpack(old_blocks[start:end])
+                expected_codes, expected_scales = _export_tile(m, start, end, old_codes, old_scales)
                 if not np.array_equal(actual_codes, expected_codes):
                     raise ValueError(f"{name} rows {start}:{end} export trits differ from checkpoint")
                 if not np.array_equal(actual_scales.view(np.uint16), expected_scales.view(np.uint16)):
                     raise ValueError(f"{name} rows {start}:{end} export scale bits differ from checkpoint")
-                old_codes, old_scales = unpack(old_blocks[start:end])
+                if model.deletion and (np.any((actual_codes != 0) & (actual_codes != old_codes))
+                                       or not np.array_equal(actual_scales.view(np.uint16), old_scales.view(np.uint16))):
+                    raise ValueError(f"Non-deletion change in {name}")
                 flips += int(np.count_nonzero(actual_codes != old_codes))
                 scales_changed += int(np.count_nonzero(actual_scales.view(np.uint16) != old_scales.view(np.uint16)))
                 expected_bytes = _patch_blocks(old_blocks[start:end], old_codes,
@@ -170,19 +190,23 @@ def export(model, destination, *, validate=None):
     if (destination.resolve() == model.source.path
             or (destination.exists() and destination.samefile(model.source.path))):
         raise ValueError("Choose a destination separate from the mapped source GGUF")
+
     snapshot = {name: (m.shadows.detach().to("cpu", copy=True), m.scales.detach().to("cpu", copy=True))
-                for name, m in model.selected.items()}
+                for name, m in model.selected.items() if m.shadows is not None}
 
     def write(temp):
         shutil.copyfile(model.source.path, temp)
         with temp.open("r+b") as stream:
-            for name, (shadows, scales) in snapshot.items():
-                m = model.selected[name]
+            for name, m in model.selected.items():
                 original = model.source.blocks(m.tensor)
                 stream.seek(m.tensor.offset)
                 for start, end in m.tiles():
-                    codes, d = hard_tile(shadows[start:end], scales[start:end])
-                    old_codes, _ = unpack(original[start:end])
+                    old_codes, old_scales = unpack(original[start:end])
+                    if name in snapshot:
+                        shadows, scales = snapshot[name]
+                        codes, d = hard_tile(shadows[start:end], scales[start:end])
+                    else:
+                        codes, d = _export_tile(m, start, end, old_codes, old_scales)
                     packed = _patch_blocks(original[start:end], old_codes, codes, d)
                     stream.write(packed.tobytes())
         report = verify(model, temp)
