@@ -17,7 +17,7 @@ For the base package, run `python -m pip install bonsai-ptq-trainer`. Check the 
 
 Use separate environments for Unsloth and standalone TRL if you want the latest compatible releases of each.
 
-## Deletion tuning (0.5.0)
+## Deletion tuning
 
 Install this checkout with `python -m pip install ".[cuda]"`. [Lu et al.](https://arxiv.org/abs/2611.10866) train a sigmoid mask and keep only coefficients whose logits are positive at inference. Here the mask acts on stored ternary gate coefficients in the rotated basis. Calibration ranks only nonzero weights using the norm of each rotated input channel.
 
@@ -35,7 +35,7 @@ calibrate(model, prompts, eta=1 / 2048)
 model.train()
 optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=0)
 for step, batch in enumerate(batches):
-    for gate in model.selected.values():
+    for gate in model.deletion_gates.values():
         gate.alpha = 100 + 900 * step / max(1, len(batches) - 1)
     optimizer.zero_grad(set_to_none=True)
     model(**batch, loss_chunk_size=512).loss.backward()
@@ -47,7 +47,27 @@ model.eval()
 report = model.export_ptq1_gguf("masked.gguf")
 ```
 
-Run calibration once on the fresh model. Call `retention_backward` once per update after accumulating task gradients. Evaluation and export apply a hard mask. The export verifier checks that each selected coefficient retains its original value or becomes zero, all scale bits match, and bytes outside the selected tensors remain unchanged.
+Run calibration once on the fresh model. Call `retention_backward` once per update after accumulating task gradients. Evaluation and export apply a hard mask. The export verifier checks that each masked gate coefficient retains its original value or becomes zero, gate scale bits match, and bytes outside the selected tensors remain unchanged.
+
+### Train the LM head alongside deletion masks (0.6.0)
+
+Select `output.weight` to fine-tune the untied LM head directly in PTQ1_0 while learning gate masks. Use this construction and optimizer in the loop above, keeping calibration before the first update.
+
+```python
+from bonsai_trainer import projected_adamw
+
+model, tokenizer = BonsaiForCausalLM.from_ptq1_gguf(
+    "base.gguf", device="cuda", trainable=["blk.46.ffn_gate.weight", "output.weight"],
+    deletion=True, train_codes=True, train_scales=True,
+)
+calibrate(model, prompts, eta=1 / 2048)
+model.train()
+optimizer = projected_adamw(model, mask_lr=5e-4, shadow_lr=0.003, scale_relative_lr=0.001)
+```
+
+With deletion enabled, `train_codes` and `train_scales` control only the head. Enable either or both when selecting it. The optimizer multiplies `scale_relative_lr` by the median positive source scale. Only gate masks receive calibration, sharpness updates and the retention penalty. Export rounds head codes and scales and verifies both against the trained values. Input embeddings stay frozen.
+
+For head-only training use `trainable="output.weight"` with `deletion=False` and skip the mask operations.
 
 ## Parallel microbatches (0.4.0)
 

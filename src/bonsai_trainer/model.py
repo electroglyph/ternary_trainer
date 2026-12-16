@@ -123,9 +123,12 @@ class BonsaiForCausalLM(PreTrainedModel):
             trainable = (trainable,)
         self.trainable_names = tuple(sorted(set(trainable)))
         self.deletion = deletion
-        if deletion and (not self.trainable_names or train_codes or train_scales
-                         or any(not n.endswith(".ffn_gate.weight") for n in self.trainable_names)):
-            raise ValueError("Deletion requires FFN gates with train_codes=False and train_scales=False")
+        if deletion:
+            gates = set(self.trainable_names) - {"output.weight"}
+            if not gates or any(not n.endswith(".ffn_gate.weight") for n in gates):
+                raise ValueError("Deletion requires FFN gates and optionally output.weight")
+            if ("output.weight" in self.trainable_names) != bool(train_codes or train_scales):
+                raise ValueError("For deletion on FFN gates, enable codes or scales only when training output.weight")
         self.train_codes = train_codes
         self.train_scales = train_scales
         self.precision = precision
@@ -162,10 +165,12 @@ class BonsaiForCausalLM(PreTrainedModel):
         def packed(name, shape):
             t = descriptor(name, shape, PTQ1_0)
             chosen = name in self.trainable_names
-            projection = DeletionGate if chosen and deletion else PackedWeight
+            masked = chosen and deletion and name != "output.weight"
+            direct = chosen and not masked
+            projection = DeletionGate if masked else PackedWeight
             layer = projection(
-                source, t, signs[t.dims[0]], s.block_size, train_codes=chosen and train_codes,
-                train_scales=chosen and train_scales, compute_dtype=_PRECISIONS[precision], tile_rows=tile_rows,
+                source, t, signs[t.dims[0]], s.block_size, train_codes=direct and train_codes,
+                train_scales=direct and train_scales, compute_dtype=_PRECISIONS[precision], tile_rows=tile_rows,
                 resident=resident, embedding=name == inverse[0],
             )
             if chosen:
@@ -204,6 +209,7 @@ class BonsaiForCausalLM(PreTrainedModel):
         if consumed != set(source.tensors):
             raise ValueError(f"Unexpected tensors: {sorted(set(source.tensors) - consumed)}")
         self.selected = selected
+        self.deletion_gates = {k: m for k, m in selected.items() if isinstance(m, DeletionGate)}
         self._ddp_params_and_buffers_to_ignore = {
             *(name for name, _ in self.named_buffers()),
             *(name + ".packed" for name, m in self.named_modules() if isinstance(m, PackedWeight)),

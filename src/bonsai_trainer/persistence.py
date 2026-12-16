@@ -39,7 +39,7 @@ def checkpoint_metadata(model):
         "source": str(model.source.path),
         "sha256": model.source.digest(),
         "trainable": list(model.trainable_names),
-        **({"deletion": True, "mask_alpha": {k: g.alpha for k, g in model.selected.items()}}
+        **({"deletion": True, "mask_alpha": {k: g.alpha for k, g in model.deletion_gates.items()}}
            if model.deletion else {}),
         "train_codes": model.train_codes,
         "train_scales": model.train_scales,
@@ -101,7 +101,7 @@ def load_checkpoint(cls, directory, *, source=None, device=None, **overrides):
         sharpness = metadata.pop("mask_alpha", {})
         model = cls(path, **(metadata | overrides))
         if model.deletion:
-            for name, gate in model.selected.items():
+            for name, gate in model.deletion_gates.items():
                 gate.alpha = float(sharpness[name])
                 if not 0 < gate.alpha < float("inf"):
                     raise ValueError("Invalid mask sharpness")
@@ -156,8 +156,10 @@ def verify(model, path):
                     raise ValueError(f"{name} rows {start}:{end} export trits differ from checkpoint")
                 if not np.array_equal(actual_scales.view(np.uint16), expected_scales.view(np.uint16)):
                     raise ValueError(f"{name} rows {start}:{end} export scale bits differ from checkpoint")
-                if model.deletion and (np.any((actual_codes != 0) & (actual_codes != old_codes))
-                                       or not np.array_equal(actual_scales.view(np.uint16), old_scales.view(np.uint16))):
+                if name in model.deletion_gates and (
+                    np.any((actual_codes != 0) & (actual_codes != old_codes))
+                    or not np.array_equal(actual_scales.view(np.uint16), old_scales.view(np.uint16))
+                ):
                     raise ValueError(f"Non-deletion change in {name}")
                 flips += int(np.count_nonzero(actual_codes != old_codes))
                 scales_changed += int(np.count_nonzero(actual_scales.view(np.uint16) != old_scales.view(np.uint16)))

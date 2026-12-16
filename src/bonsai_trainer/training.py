@@ -20,13 +20,15 @@ def source_scale_median(source, name):
     return float(np.partition(positive, middle)[middle])
 
 
-def parameter_groups(model, *, shadow_lr=0.003, scale_relative_lr=0.001):
-    if getattr(model, "deletion", False):
-        raise ValueError("Use AdamW on the gate logits without master projection")
-    if any(not math.isfinite(lr) or lr < 0 for lr in (shadow_lr, scale_relative_lr)):
+def parameter_groups(model, *, shadow_lr=0.003, scale_relative_lr=0.001, mask_lr=5e-4):
+    if any(not math.isfinite(lr) or lr < 0 for lr in (shadow_lr, scale_relative_lr, mask_lr)):
         raise ValueError("Learning rates must be finite and nonnegative")
     groups = []
     for name, matrix in model.selected.items():
+        if matrix.shadows is None:
+            groups.append({"params": [matrix.logits], "lr": mask_lr, "weight_decay": 0.,
+                           "gguf_name": name, "master": "mask"})
+            continue
         if matrix.shadows.requires_grad:
             groups.append({"params": [matrix.shadows], "lr": shadow_lr, "weight_decay": 0.,
                            "gguf_name": name, "master": "trits"})
@@ -39,14 +41,16 @@ def parameter_groups(model, *, shadow_lr=0.003, scale_relative_lr=0.001):
 
 def install_projection(optimizer, model, *, clamp_shadows=True):
     """Install on the underlying optimizer before a caller wraps it in AMP."""
-    if getattr(model, "deletion", False):
-        raise ValueError("Deletion logits must not be projected")
     if getattr(optimizer, "fused", False) or any(group.get("fused") for group in optimizer.param_groups):
         raise ValueError("Use a non-fused optimizer so AMP skips suppress post-step projection")
     owned = {id(p) for group in optimizer.param_groups for p in group["params"]}
 
     bounds = []
     for name, matrix in model.selected.items():
+        if matrix.shadows is None:
+            if id(matrix.logits) in owned:
+                bounds.append((name, matrix.logits, None))
+            continue
         if id(matrix.shadows) in owned:
             bounds.append((name, matrix.shadows, (-1, 1) if clamp_shadows else None))
         if id(matrix.scales) in owned:
@@ -65,9 +69,9 @@ def install_projection(optimizer, model, *, clamp_shadows=True):
     return optimizer.register_step_post_hook(project)
 
 
-def projected_adamw(model, *, shadow_lr=0.003, scale_relative_lr=0.001, betas=(0.9, 0.99), eps=1e-8):
+def projected_adamw(model, *, shadow_lr=0.003, scale_relative_lr=0.001, mask_lr=5e-4, betas=(0.9, 0.99), eps=1e-8):
     """Build AdamW with separate master learning rates and post-step projection."""
-    groups = parameter_groups(model, shadow_lr=shadow_lr, scale_relative_lr=scale_relative_lr)
+    groups = parameter_groups(model, shadow_lr=shadow_lr, scale_relative_lr=scale_relative_lr, mask_lr=mask_lr)
     if not groups:
         raise ValueError("Select at least one trainable GGUF tensor")
     optimizer = torch.optim.AdamW(groups, betas=betas, eps=eps, foreach=False, fused=False)

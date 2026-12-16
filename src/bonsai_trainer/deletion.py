@@ -55,14 +55,14 @@ def calibrate(model, prompts, eta=1 / 2048):
     """Collect channel norms on unmasked, rotated gate inputs without padding."""
     if not model.deletion or not 0 <= eta < 1:
         raise ValueError("Expected a deletion model and 0 <= eta < 1")
-    gates = list(model.selected.values())
+    gates = list(model.deletion_gates.values())
     norms = {g: g.logits.new_zeros(g.width) for g in gates}
 
     def observe(gate, args, kwargs):
         x = args[0] if kwargs.get("rotated") else gate.rotate(args[0])
         norms[gate].add_(x.float().reshape(-1, gate.width).square().sum(0))
 
-    last = max(int(name.split(".")[1]) for name in model.selected)
+    last = max(int(name.split(".")[1]) for name in model.deletion_gates)
     handles = [g.register_forward_pre_hook(observe, with_kwargs=True) for g in gates]
     try:
         # All positive logits in eval mode give the exact base projection.
@@ -91,6 +91,6 @@ def retention_backward(model, strength):
     if not model.deletion or not model.training or not 0 <= strength < math.inf:
         raise ValueError("Expected a deletion training model and nonnegative strength")
     if strength:
-        for gate in model.selected.values():
+        for gate in model.deletion_gates.values():
             for start, end in gate.tiles():
                 (-strength * gate.soft_weight(start, end).square().sum()).backward()
