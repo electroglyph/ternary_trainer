@@ -1,6 +1,8 @@
-# Bonsai PTQ1_0 trainer
+# Bonsai ternary GGUF trainer
 
-Train selected weights of Prism Ternary Bonsai 2.5 27B directly from a `PTQ1_0` GGUF. The file supplies the model and tokenizer. Frozen weights stay packed, and you can export your updates to a new GGUF.
+Train selected PTQ1_0 or TQ1_0 matrices in Prism-rotated hybrid GGUF checkpoints. The existing `from_ptq1_gguf` and `export_ptq1_gguf` methods preserve the source encoding. The examples below use PTQ1_0.
+
+TQ1_0 uses 256 trits per scale. Explicit-post rotations apply signs after the transform. Q2_K embeddings and Q3_K output heads are frozen. Resident mode caches the decoded head in compute precision. Use `resident=False` for tiled decoding. External runtime verification requires a build that understands the checkpoint’s rotation metadata.
 
 ## Install from PyPI
 

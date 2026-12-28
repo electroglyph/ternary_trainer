@@ -11,10 +11,10 @@ from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from . import tokenizer as tokenizer_module
-from .gguf import F32, PTQ1_0, Q4_0, GGUF
+from .gguf import F16, Q2_K, Q3_K, TQ1_0, F32, PTQ1_0, Q4_0, GGUF
 from .deletion import DeletionGate
 from .graph import Block, rms
-from .weights import PackedWeight
+from .weights import PackedWeight, FrozenKWeight
 
 _PRECISIONS = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 
@@ -56,14 +56,14 @@ class Shape:
 
     @classmethod
     def read(cls, meta, scan_chunk):
-        if meta.get("general.architecture") != "qwen35" or meta.get("general.file_type") != PTQ1_0:
-            raise ValueError("Expected Prism PTQ1_0 qwen35")
+        if meta.get("general.architecture") != "qwen35":
+            raise ValueError("Expected Prism ternary qwen35")
         q = {key.removeprefix("qwen35."): value for key, value in meta.items() if key.startswith("qwen35.")}
         h = {key.removeprefix("prism.hadamard."): value for key, value in meta.items()
              if key.startswith("prism.hadamard.")}
-        if (h["version"], h["transform"], h["axis"], h["sign_mode"]) != (
-            1, "normalized-sylvester-walsh-hadamard", "input-last-dimension", "explicit"
-        ):
+        if (h.get("version"), h.get("transform"), h.get("axis")) != (
+            1, "normalized-sylvester-walsh-hadamard", "input-last-dimension"
+        ) or h.get("sign_mode") not in ("explicit", "explicit-post"):
             raise ValueError("Unsupported Hadamard metadata")
         draft = q["nextn_predict_layers"]
         s = cls(q["block_count"] - draft, draft, q["full_attention_interval"],
@@ -88,8 +88,9 @@ class Shape:
                 or not (0 < s.eps < 1 and 1 < s.rope_base < float("inf"))
                 or s.block_size & (s.block_size - 1) or type(s.gdn_grouped) is not bool):
             raise ValueError("Unsupported qwen35 geometry")
-        optional = {"attention.recurrent_layers", "attention.scale"}
-        if optional.intersection(q):
+        flags = q.get("attention.recurrent_layers")
+        expected = [(i + 1) % s.interval != 0 for i in range(s.layers)]
+        if "attention.scale" in q or (flags is not None and flags != expected + [False] * draft):
             raise ValueError("Unsupported qwen35 attention overrides")
         return s
 
@@ -140,12 +141,14 @@ class BonsaiForCausalLM(PreTrainedModel):
 
         prefix = "prism.hadamard."
         forward = tmeta[prefix + "weight_names"]
-        inverse = tmeta[prefix + "inverse_weight_names"]
-        all_packed = {t.name for t in source.tensors.values() if t.kind == PTQ1_0}
-        if (inverse != ["token_embd.weight"] or set(forward) | set(inverse) != all_packed
+        inverse = tmeta.get(prefix + "inverse_weight_names", [])
+        kinds = {PTQ1_0, TQ1_0}
+        all_packed = {t.name for t in source.tensors.values() if t.kind in kinds}
+        expected_inverse = ["token_embd.weight"] if "token_embd.weight" in all_packed else []
+        if (inverse != expected_inverse or set(forward) | set(inverse) != all_packed
                 or len(forward) + len(inverse) != len(all_packed)
                 or set(self.trainable_names) - all_packed):
-            raise ValueError("Invalid rotation manifest or non-PTQ1_0 trainable name")
+            raise ValueError("Invalid rotation manifest or non-ternary trainable name")
         widths, values = tmeta[prefix + "sign_widths"], tmeta[prefix + "sign_values"]
         if (set(widths) != {source.tensors[name].dims[0] for name in all_packed}
                 or len(widths) != len(set(widths)) or len(values) != sum(widths)
@@ -157,13 +160,17 @@ class BonsaiForCausalLM(PreTrainedModel):
 
         def descriptor(name, shape, kind):
             t = source.tensors.get(name)
-            if t is None or t.shape != shape or t.kind != kind:
+            if t is None or t.shape != shape or t.kind not in (kind if isinstance(kind, tuple) else (kind,)):
                 raise ValueError(f"Missing or mismatched {name}, expected type {kind} and shape {shape}")
             consumed.add(name)
             return t
 
         def packed(name, shape):
-            t = descriptor(name, shape, PTQ1_0)
+            aux = {"token_embd.weight": Q2_K, "output.weight": Q3_K}
+            if name in aux and name not in all_packed:
+                t = descriptor(name, shape, aux[name])
+                return FrozenKWeight(source, t, _PRECISIONS[precision], tile_rows, resident)
+            t = descriptor(name, shape, (PTQ1_0, TQ1_0))
             chosen = name in self.trainable_names
             masked = chosen and deletion and name != "output.weight"
             direct = chosen and not masked
@@ -171,14 +178,15 @@ class BonsaiForCausalLM(PreTrainedModel):
             layer = projection(
                 source, t, signs[t.dims[0]], s.block_size, train_codes=direct and train_codes,
                 train_scales=direct and train_scales, compute_dtype=_PRECISIONS[precision], tile_rows=tile_rows,
-                resident=resident, embedding=name == inverse[0],
+                resident=resident, embedding=name in inverse,
             )
             if chosen:
                 selected[name] = layer
             return layer
 
         def plain(name, shape):
-            return torch.from_numpy(source.f32(descriptor(name, shape, F32)).copy())
+            t = descriptor(name, shape, (F32, F16))
+            return torch.from_numpy(source.f32(t).copy())
 
         self.embed_tokens = packed("token_embd.weight", (s.vocab, s.hidden))
         self.lm_head = packed("output.weight", (s.vocab, s.hidden))
@@ -193,19 +201,22 @@ class BonsaiForCausalLM(PreTrainedModel):
                 lambda name, shape: plain(prefix + name, shape),
             ))
         draft = f"blk.{s.layers}."
-        for name, shape in {
-            "attn_q": (s.heads * s.head_dim * 2, s.hidden),
-            "attn_k": (s.kv_heads * s.head_dim, s.hidden),
-            "attn_v": (s.kv_heads * s.head_dim, s.hidden),
-            "attn_output": (s.hidden, s.heads * s.head_dim),
-            "ffn_up": (s.ffn, s.hidden), "ffn_gate": (s.ffn, s.hidden),
-            "ffn_down": (s.hidden, s.ffn), "nextn.eh_proj": (s.hidden, 2 * s.hidden),
-        }.items():
-            descriptor(draft + name + ".weight", shape, Q4_0)
-        for name in ("attn_norm", "post_attention_norm", "nextn.enorm", "nextn.hnorm", "nextn.shared_head_norm"):
-            descriptor(draft + name + ".weight", (s.hidden,), F32)
-        for name in ("attn_k_norm", "attn_q_norm"):
-            descriptor(draft + name + ".weight", (s.head_dim,), F32)
+        # Some exporters count the draft layer but omit its weights entirely.
+        # If present, require the complete frozen draft before accepting the file.
+        if any(name.startswith(draft) for name in source.tensors):
+            for name, shape in {
+                "attn_q": (s.heads * s.head_dim * 2, s.hidden),
+                "attn_k": (s.kv_heads * s.head_dim, s.hidden),
+                "attn_v": (s.kv_heads * s.head_dim, s.hidden),
+                "attn_output": (s.hidden, s.heads * s.head_dim),
+                "ffn_up": (s.ffn, s.hidden), "ffn_gate": (s.ffn, s.hidden),
+                "ffn_down": (s.hidden, s.ffn), "nextn.eh_proj": (s.hidden, 2 * s.hidden),
+            }.items():
+                descriptor(draft + name + ".weight", shape, Q4_0)
+            for name in ("attn_norm", "post_attention_norm", "nextn.enorm", "nextn.hnorm", "nextn.shared_head_norm"):
+                descriptor(draft + name + ".weight", (s.hidden,), F32)
+            for name in ("attn_k_norm", "attn_q_norm"):
+                descriptor(draft + name + ".weight", (s.head_dim,), F32)
         if consumed != set(source.tensors):
             raise ValueError(f"Unexpected tensors: {sorted(set(source.tensors) - consumed)}")
         self.selected = selected

@@ -181,7 +181,7 @@ def verify(model, path):
 def _patch_blocks(original, old_codes, codes, scales):
     packed = pack(codes, scales)
     same_trits = (codes == old_codes).all(-1)
-    packed[..., :26][same_trits] = original[..., :26][same_trits]
+    packed[..., :-2][same_trits] = original[..., :-2][same_trits]
     return packed
 
 

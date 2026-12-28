@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from .gguf import GGUF, PTQ1_0
+from .gguf import GGUF, PTQ1_0, TQ1_0
 from .model import BonsaiForCausalLM
 from .persistence import verify
 from .runtime import Prism, compare_logits, sequence_nll
@@ -38,7 +38,7 @@ def _inspect(args):
         "packed": [
             {"name": t.name, "shape": t.shape, "trainable_elements": t.shape[0] * t.shape[1],
              "shadow_adamw_bytes": t.shape[0] * t.shape[1] * 16}
-            for t in source.tensors.values() if t.kind == PTQ1_0 and
+            for t in source.tensors.values() if t.kind in (PTQ1_0, TQ1_0) and
             (args.tensor is None or t.name in args.tensor)
         ],
     }

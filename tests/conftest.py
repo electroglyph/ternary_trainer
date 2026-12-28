@@ -22,7 +22,7 @@ def _scalar(x):
 
 
 @pytest.fixture
-def miniature(tmp_path):
+def miniature(tmp_path, request):
     """A two-layer graph in the same layout, including immutable draft tensors."""
     path = tmp_path / "tiny.gguf"
     m = {
@@ -72,8 +72,25 @@ def miniature(tmp_path):
             add(2, {"nextn.eh_proj.weight": (128, 256)})
             add(0, {"nextn.enorm.weight": (128,), "nextn.hnorm.weight": (128,),
                     "nextn.shared_head_norm.weight": (128,)})
+    group = getattr(request, "param", 128)
+    if group == 256:
+        m.update({"general.file_type": 36, "qwen35.embedding_length": 256,
+                  "qwen35.ssm.inner_size": 256, "qwen35.ssm.time_step_rank": 8,
+                  "qwen35.attention.head_count": 8, "qwen35.feed_forward_length": 512,
+                  "qwen35.attention.recurrent_layers": [True, False, False],
+                  "prism.hadamard.sign_mode": "explicit-post",
+                  "prism.hadamard.sign_widths": [256, 512],
+                  "prism.hadamard.sign_values": [-1, 1] * 384})
+        del m["prism.hadamard.inverse_weight_names"]
+        shapes = {n: (34 if k == 143 else k, tuple(2*d if d >= 128 else d for d in dims))
+                  for n, (k, dims) in shapes.items() if not n.startswith("blk.2.")}
+        shapes.update({"token_embd.weight": (10, (20, 256)), "output.weight": (11, (20, 256)),
+                       "blk.0.attn_qkv.weight": (34, (384, 256)),
+                       "blk.0.ssm_conv1d.weight": (0, (384, 4)), "blk.0.ssm_a": (0, (8,)),
+                       "blk.0.ssm_dt.bias": (0, (8,)), "blk.0.ssm_alpha.weight": (1, (8, 256)),
+                       "blk.0.ssm_beta.weight": (1, (8, 256))})
     m["prism.hadamard.weight_names"] = [
-        name for name, (kind, _) in shapes.items() if kind == 143 and name != "token_embd.weight"
+        name for name, (kind, _) in shapes.items() if kind in (143, 34) and name != "token_embd.weight"
     ]
     fields = bytearray()
     for name, val in m.items():
@@ -94,11 +111,15 @@ def miniature(tmp_path):
         if kind == 0:
             val = -0.1 if name == "blk.0.ssm_a" else 0.1
             payloads += np.full(shape, val, dtype="<f4").tobytes()
+        elif kind in (10, 11):
+            payloads += bytes(shape[0] * (84 if kind == 10 else 110))
+        elif kind == 1:
+            payloads += np.full(shape, 0.1, dtype="<f2").tobytes()
         elif kind == 2:
             payloads += bytes(int(np.prod(shape)) // 32 * 18)
         else:
-            groups = (shape[0], shape[1] // 128)
-            codes = rng.integers(-1, 2, (*groups, 128), dtype=np.int8)
+            groups = (shape[0], shape[1] // group)
+            codes = rng.integers(-1, 2, (*groups, group), dtype=np.int8)
             scales = rng.uniform(0.01, 0.1, groups).astype("<f2")
             payloads += pack(codes, scales).tobytes()
     header = struct.pack("<4sIQQ", b"GGUF", 3, len(shapes), len(m)) + fields + directory

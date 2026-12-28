@@ -7,10 +7,11 @@ import torch
 
 
 def source_scale_median(source, name):
+    from .gguf import PTQ1_0, TQ1_0
     tensor = source.tensors.get(name)
-    if tensor is None:
+    if tensor is None or tensor.kind not in (PTQ1_0, TQ1_0):
         raise ValueError(f"Unknown tensor {name}")
-    delta = source.blocks(tensor)[..., 26:28].view("<f2")[..., 0]
+    delta = source.blocks(tensor)[..., -2:].view("<f2")[..., 0]
     if not np.all(np.isfinite(delta) & (delta >= 0)):
         raise ValueError(f"Invalid source scale in {name}")
     positive = delta[delta > 0]
@@ -191,7 +192,7 @@ def diagnostics(model, previous=None):
                 flips_since_previous += int(np.count_nonzero(previous_q != new_q))
                 ref = last_u.flatten()[::stride].cpu().numpy()
             movements.append(np.abs(u.flatten()[::stride].cpu().numpy() - ref))
-            group_stride = max(1, stride // 128)
+            group_stride = max(1, stride // old_q.shape[-1])
             src = old_d.ravel()[::group_stride].astype(np.float32)
             now = new_d.ravel()[::group_stride].astype(np.float32)
             positive = src > 0

@@ -10,11 +10,18 @@ from pathlib import Path
 import numpy as np
 
 F32 = 0
+F16 = 1
 Q4_0 = 2
+Q2_K = 10
+Q3_K = 11
+TQ1_0 = 34
 PTQ1_0 = 143
 BLOCK = 128
 BLOCK_BYTES = 28
-_TYPES = {F32: (1, 4), Q4_0: (32, 18), PTQ1_0: (BLOCK, BLOCK_BYTES)}
+_TYPES = {
+    F32: (1, 4), F16: (1, 2), Q4_0: (32, 18), Q2_K: (256, 84), Q3_K: (256, 110),
+    PTQ1_0: (BLOCK, BLOCK_BYTES), TQ1_0: (256, 54),
+}
 _SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f",
             7: "?", 10: "Q", 11: "q", 12: "d"}
 
@@ -123,12 +130,15 @@ class GGUF:
         return self._digest
 
     def f32(self, tensor):
+        if tensor.kind == F16:
+            return np.ndarray(tensor.shape, "<f2", self.data, tensor.offset).astype(np.float32)
         if tensor.kind != F32:
             raise TypeError(tensor.name)
         return np.ndarray(tensor.shape, "<f4", self.data, tensor.offset)
 
     def blocks(self, tensor):
-        if tensor.kind != PTQ1_0:
+        if tensor.kind not in (PTQ1_0, TQ1_0, Q2_K, Q3_K):
             raise TypeError(tensor.name)
         rows, width = tensor.shape
-        return np.ndarray((rows, width // BLOCK, BLOCK_BYTES), np.uint8, self.data, tensor.offset)
+        group, size = _TYPES[tensor.kind]
+        return np.ndarray((rows, width // group, size), np.uint8, self.data, tensor.offset)
