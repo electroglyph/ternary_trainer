@@ -2,7 +2,7 @@
 
 Train selected PTQ1_0 or TQ1_0 matrices in Prism-rotated hybrid GGUF checkpoints. The existing `from_ptq1_gguf` and `export_ptq1_gguf` methods preserve the source encoding. The examples below use PTQ1_0.
 
-TQ1_0 uses 256 trits per scale. Explicit-post rotations apply signs after the transform. Q2_K embeddings and Q3_K output heads are frozen. Resident mode caches the decoded head in compute precision. Use `resident=False` for tiled decoding. External runtime verification requires a build that understands the checkpoint’s rotation metadata.
+TQ1_0 uses 256 trits per scale. Starting with 0.7.1, recurrent blocks with TQ1_0 QKV projections add epsilon to the squared norm before taking the square root, matching the supported reference runtime. PTQ1_0 blocks retain the norm floor. Explicit-post rotations apply signs after the transform. Q2_K embeddings and Q3_K output heads are frozen. Resident mode caches the decoded head in compute precision. Use `resident=False` for tiled decoding. External runtime verification requires a build that understands the checkpoint’s rotation metadata.
 
 ## Install from PyPI
 

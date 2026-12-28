@@ -5,6 +5,16 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from .gguf import TQ1_0
+
+
+def normalize_recurrent(block, x):
+    eps = block.spec.eps
+    # The TQ1_0 reference graph uses RMSNorm(eps / width) / sqrt(width).
+    if getattr(getattr(block.qkv, "tensor", None), "kind", None) == TQ1_0:
+        return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + eps)
+    return F.normalize(x, dim=-1, eps=eps)
+
 
 def rms(x, weight, eps):
     return (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)) * weight
@@ -106,7 +116,7 @@ class Block(nn.Module):
 
         def normalize(y):
             y = y.reshape(len(x), s.key_heads, s.key_dim)
-            return F.normalize(y, dim=-1, eps=s.eps).repeat(1, repeat, 1)
+            return normalize_recurrent(self, y).repeat(1, repeat, 1)
 
         q, k = normalize(q), normalize(k)
         v = v.reshape_as(z)

@@ -50,3 +50,28 @@ def test_post_rotation_training_and_export(miniature, tmp_path):
     copy.source.meta["qwen35.attention.recurrent_layers"][0] = False
     with pytest.raises(ValueError, match="overrides"):
         BonsaiForCausalLM(copy.source)
+
+
+@pytest.mark.parametrize("miniature", [128, 256], indirect=True)
+def test_small_recurrent_vectors(miniature, monkeypatch):
+    from bonsai_trainer import graph
+
+    block = BonsaiForCausalLM(miniature, precision="float32").layers[0]
+    block.qkv.register_forward_hook(lambda m, args, out: torch.full_like(out, 1e-4))
+    captured = []
+    scan = graph.delta_scan
+
+    def record(q, k, *args):
+        captured.extend((q, k))
+        return scan(q, k, *args)
+
+    monkeypatch.setattr(graph, "delta_scan", record)
+    s = block.spec
+    block.linear_attention(torch.ones(1, s.hidden), 1)
+    raw = torch.nn.functional.silu(block.conv[0, -1] * 1e-4)
+    squared = s.key_dim * raw.square()
+    denominator = ((squared + s.eps).sqrt() if block.qkv.group_size == 256
+                   else squared.sqrt().clamp_min(s.eps))
+    assert len(captured) == 2
+    for vector in captured:
+        torch.testing.assert_close(vector, (raw / denominator).expand_as(vector))
